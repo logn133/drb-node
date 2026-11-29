@@ -50,6 +50,10 @@ BOT_READY_TIMEOUT = 15     # seconds to wait for a Discord login to become ready
 WATCHDOG_INTERVAL = 15     # seconds between reconcile passes
 STREAM_RETRY_DELAY = 5     # seconds to back off before re-arming an audio source
 REPORT_EVERY_TICKS = 4     # unconditional actual-state report every ~60s
+# DAVE (E2EE) watchdog: a voice link whose encryption never becomes ready sends
+# audio listeners silently drop. Rejoin for a fresh handshake, backing off so a
+# link that never recovers doesn't spam join/leave sounds in the channel.
+E2EE_REJOIN_BACKOFF = (30, 120, 600)   # seconds not-ready before rejoin #1, #2, #3+
 _VOICE_TYPES = (discord.ChannelType.voice, discord.ChannelType.stage_voice)
 
 
@@ -75,6 +79,8 @@ class _Voice:
     error: Optional[str] = None
     code: Optional[str] = None
     meter: Optional["_LevelMeter"] = None
+    e2ee_bad_since: Optional[float] = None   # monotonic time encryption was first seen not ready
+    e2ee_rejoins: int = 0
 
 
 class _LevelMeter(discord.AudioSource):
@@ -394,9 +400,12 @@ class RadioManager:
             return
         vc = v.vc
         if vc is not None and vc.is_connected() and getattr(vc.channel, "id", None) == v.channel_id:
+            if await self._e2ee_rejoin_needed(v):
+                return
             if not vc.is_playing():
                 self._play(v)
-            v.state, v.error, v.code = "connected", None, None
+            if v.code != "e2ee_not_ready":
+                v.state, v.error, v.code = "connected", None, None
             return
         refusal = _join_refusal(guild, channel)
         if refusal:
@@ -505,6 +514,37 @@ class RadioManager:
     # ------------------------------------------------------------------
     # Teardown
     # ------------------------------------------------------------------
+
+    async def _e2ee_rejoin_needed(self, v: _Voice) -> bool:
+        """Rejoin a voice link whose DAVE encryption isn't ready (see _voice_crypto).
+        True when it dropped the link — the next reconcile pass reconnects."""
+        crypto = _voice_crypto(v.vc)
+        if not crypto.get("dave_version") or crypto.get("can_encrypt"):
+            if v.e2ee_bad_since is not None:
+                logger.info(f"Stream {v.stream_id}: voice encryption ready.")
+            v.e2ee_bad_since = None
+            if v.code == "e2ee_not_ready":
+                v.state, v.error, v.code = "connected", None, None
+            return False
+        now = time.monotonic()
+        if v.e2ee_bad_since is None:
+            v.e2ee_bad_since = now
+        v.state, v.code = "connected", "e2ee_not_ready"
+        v.error = (f"Discord voice encryption (DAVE v{crypto['dave_version']}) is not ready — listeners "
+                   f"hear nothing. Rejoined {v.e2ee_rejoins}x so far.")
+        wait = E2EE_REJOIN_BACKOFF[min(v.e2ee_rejoins, len(E2EE_REJOIN_BACKOFF) - 1)]
+        if now - v.e2ee_bad_since < wait:
+            return False
+        v.e2ee_rejoins += 1
+        v.e2ee_bad_since = None
+        logger.warning(f"Stream {v.stream_id}: encryption not ready after {wait}s {crypto} — "
+                       f"rejoining for a fresh handshake (#{v.e2ee_rejoins}).")
+        try:
+            await v.vc.disconnect(force=True)
+        except Exception as e:
+            logger.warning(f"Stream {v.stream_id}: disconnect for rejoin failed: {e}")
+        v.vc, v.meter = None, None
+        return True
 
     async def _disconnect(self, v: _Voice) -> None:
         vc, v.vc = v.vc, None
@@ -622,7 +662,8 @@ class RadioManager:
             v = self._voices.get(sid)
             if v is None or v.vc is None:
                 continue
-            diag = {"playing": bool(v.vc.is_playing()), **_voice_crypto(v.vc)}
+            diag = {"playing": bool(v.vc.is_playing()), "e2ee_rejoins": v.e2ee_rejoins,
+                    **_voice_crypto(v.vc)}
             if v.meter is not None:
                 diag.update(v.meter.take_report())
             st["audio"] = diag

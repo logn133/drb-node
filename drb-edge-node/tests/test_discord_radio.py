@@ -361,3 +361,35 @@ def test_level_meter_reports_peak_and_resets():
     r = m.take_report()
     assert r["frames"] == 2 and r["peak_dbfs"] == -6.0 and r["loud_ago_s"] == 0
     assert m.take_report()["peak_dbfs"] is None   # window resets per report
+
+
+async def test_e2ee_not_ready_is_reported_then_rejoined(env, monkeypatch):
+    """DAVE never ready → listeners hear nothing; report it, then rejoin after the backoff."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(discord_radio.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(discord_radio, "E2EE_REJOIN_BACKOFF", (30, 120))
+    await env.mgr.apply_desired(_desired(1, (1, 11, "t1")))
+    vc = env.guilds[1].voice_client
+    vc._connection = type("C", (), {"dave_protocol_version": 1, "dave_session": None, "can_encrypt": False})()
+
+    await env.mgr.tick()
+    st = env.mgr.snapshot()["streams"]["1:11"]
+    assert st["code"] == "e2ee_not_ready" and "encryption" in st["error"]
+    assert vc.is_connected()                      # inside the backoff: no rejoin yet
+
+    clock["t"] += 31
+    await env.mgr.tick()                          # past it: dropped for a fresh handshake
+    assert not vc.is_connected()
+    await env.mgr.tick()                          # next pass reconnects
+    new = env.guilds[1].voice_client
+    assert new is not vc and new.is_connected()
+    st = env.mgr.snapshot()["streams"]["1:11"]
+    assert st["code"] is None and env.mgr._voices["1:11"].e2ee_rejoins == 1
+
+
+async def test_e2ee_ready_link_is_left_alone(env):
+    await env.mgr.apply_desired(_desired(1, (1, 11, "t1")))
+    vc = env.guilds[1].voice_client
+    vc._connection = type("C", (), {"dave_protocol_version": 1, "dave_session": None, "can_encrypt": True})()
+    await env.mgr.tick()
+    assert vc.is_connected() and env.mgr.snapshot()["streams"]["1:11"]["code"] is None
