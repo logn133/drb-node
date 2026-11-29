@@ -371,6 +371,7 @@ async def test_e2ee_not_ready_is_reported_then_rejoined(env, monkeypatch):
     await env.mgr.apply_desired(_desired(1, (1, 11, "t1")))
     vc = env.guilds[1].voice_client
     vc._connection = type("C", (), {"dave_protocol_version": 1, "dave_session": None, "can_encrypt": False})()
+    vc.channel.members = [type("M", (), {"bot": False})()]   # someone listening
 
     await env.mgr.tick()
     st = env.mgr.snapshot()["streams"]["1:11"]
@@ -392,4 +393,17 @@ async def test_e2ee_ready_link_is_left_alone(env):
     vc = env.guilds[1].voice_client
     vc._connection = type("C", (), {"dave_protocol_version": 1, "dave_session": None, "can_encrypt": True})()
     await env.mgr.tick()
+    assert vc.is_connected() and env.mgr.snapshot()["streams"]["1:11"]["code"] is None
+
+
+async def test_e2ee_not_ready_in_empty_channel_is_not_a_fault(env, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(discord_radio.time, "monotonic", lambda: clock["t"])
+    await env.mgr.apply_desired(_desired(1, (1, 11, "t1")))
+    vc = env.guilds[1].voice_client
+    vc._connection = type("C", (), {"dave_protocol_version": 1, "dave_session": None, "can_encrypt": False})()
+    vc.channel.members = [type("M", (), {"bot": True})()]   # only the radio bot itself
+    for _ in range(3):
+        clock["t"] += 700
+        await env.mgr.tick()
     assert vc.is_connected() and env.mgr.snapshot()["streams"]["1:11"]["code"] is None

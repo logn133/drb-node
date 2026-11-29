@@ -147,6 +147,14 @@ def _voice_crypto(vc) -> dict:
         return {}
 
 
+def _listeners(vc) -> int:
+    """Non-bot members in the voice link's channel (unknown cache → assume 1)."""
+    members = getattr(getattr(vc, "channel", None), "members", None)
+    if members is None:
+        return 1
+    return sum(1 for m in members if not getattr(m, "bot", False))
+
+
 def _join_refusal(guild, channel) -> Optional[tuple[str, str]]:
     """Why Discord would refuse this bot's voice join, or None.
 
@@ -519,7 +527,10 @@ class RadioManager:
         """Rejoin a voice link whose DAVE encryption isn't ready (see _voice_crypto).
         True when it dropped the link — the next reconcile pass reconnects."""
         crypto = _voice_crypto(v.vc)
-        if not crypto.get("dave_version") or crypto.get("can_encrypt"):
+        # Discord only completes the MLS handshake with someone to share keys
+        # with: in an empty channel "not ready" is expected, not a fault, and
+        # rejoining there just churns. Only flag it when someone is listening.
+        if not crypto.get("dave_version") or crypto.get("can_encrypt") or not _listeners(v.vc):
             if v.e2ee_bad_since is not None:
                 logger.info(f"Stream {v.stream_id}: voice encryption ready.")
             v.e2ee_bad_since = None
@@ -663,6 +674,7 @@ class RadioManager:
             if v is None or v.vc is None:
                 continue
             diag = {"playing": bool(v.vc.is_playing()), "e2ee_rejoins": v.e2ee_rejoins,
+                    "listeners": _listeners(v.vc),
                     **_voice_crypto(v.vc)}
             if v.meter is not None:
                 diag.update(v.meter.take_report())
