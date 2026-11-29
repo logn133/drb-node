@@ -34,7 +34,9 @@ Audio: each voice connection plays the PulseAudio monitor (``-f pulse`` on
 from __future__ import annotations
 
 import asyncio
+import math
 import time
+from array import array
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
@@ -72,6 +74,71 @@ class _Voice:
     state: str = "connecting"
     error: Optional[str] = None
     code: Optional[str] = None
+    meter: Optional["_LevelMeter"] = None
+
+
+class _LevelMeter(discord.AudioSource):
+    """Pass-through AudioSource that measures what is handed to Discord.
+
+    Remote debugging (node-26 Discord-silent): a node in the field can't be
+    shelled into, so the level of the PCM actually sent — and whether the
+    voice link can E2EE-encrypt it — rides on the actual-state report to C2.
+    Runs on discord.py's player thread: plain counters, no locking needed for
+    a diagnostic read.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.frames = 0          # 20 ms frames read since this source started
+        self.window_peak = 0     # max |sample| since the last report
+        self.last_loud = None    # monotonic time of the last non-silent frame
+
+    def read(self) -> bytes:
+        data = self.inner.read()
+        if data:
+            self.frames += 1
+            samples = array("h", data[: len(data) - len(data) % 2])
+            # Every 8th sample is plenty for a level reading, and keeps the
+            # player thread cheap on a Pi.
+            peak = max((abs(x) for x in samples[::8]), default=0)
+            if peak > self.window_peak:
+                self.window_peak = peak
+            if peak > 328:   # ~ -40 dBFS: above the floor of an idle sink
+                self.last_loud = time.monotonic()
+        return data
+
+    def is_opus(self) -> bool:
+        return False
+
+    def cleanup(self) -> None:
+        cleanup = getattr(self.inner, "cleanup", None)
+        if cleanup:
+            cleanup()
+
+    def take_report(self) -> dict:
+        peak, self.window_peak = self.window_peak, 0
+        dbfs = round(20 * math.log10(peak / 32768), 1) if peak else None
+        ago = None if self.last_loud is None else round(time.monotonic() - self.last_loud)
+        return {"frames": self.frames, "peak_dbfs": dbfs, "loud_ago_s": ago}
+
+
+def _voice_crypto(vc) -> dict:
+    """E2EE (DAVE) state of a voice link. discord.py sends audio UNENCRYPTED
+    while a DAVE channel's session isn't ready — listeners drop those packets
+    while the bot's speaking ring still lights, which looks exactly like
+    'connected, green, silent'."""
+    conn = getattr(vc, "_connection", None)
+    if conn is None:
+        return {}
+    try:
+        sess = getattr(conn, "dave_session", None)
+        return {
+            "dave_version": getattr(conn, "dave_protocol_version", None),
+            "dave_ready": bool(sess is not None and getattr(sess, "ready", False)),
+            "can_encrypt": bool(getattr(conn, "can_encrypt", False)),
+        }
+    except Exception:
+        return {}
 
 
 def _join_refusal(guild, channel) -> Optional[tuple[str, str]]:
@@ -410,7 +477,8 @@ class RadioManager:
             self._schedule_replay(v.stream_id)
             return
         try:
-            vc.play(self._audio_factory(), after=lambda err, sid=v.stream_id: self._on_audio_end(sid, err))
+            v.meter = _LevelMeter(self._audio_factory())
+            vc.play(v.meter, after=lambda err, sid=v.stream_id: self._on_audio_end(sid, err))
         except Exception as e:
             logger.error(f"Stream {v.stream_id}: could not start audio: {e}")
             self._schedule_replay(v.stream_id)
@@ -547,9 +615,23 @@ class RadioManager:
             "streams": streams,
         }
 
+    def _with_diagnostics(self, snap: dict) -> dict:
+        """Add per-stream audio level + E2EE state. Kept out of snapshot() so
+        a changing level doesn't count as a state change on every tick."""
+        for sid, st in snap["streams"].items():
+            v = self._voices.get(sid)
+            if v is None or v.vc is None:
+                continue
+            diag = {"playing": bool(v.vc.is_playing()), **_voice_crypto(v.vc)}
+            if v.meter is not None:
+                diag.update(v.meter.take_report())
+            st["audio"] = diag
+            logger.info(f"Discord stream {sid} audio: {diag}")
+        return snap
+
     async def publish_actual(self) -> None:
         try:
-            await self._publish(self.snapshot())
+            await self._publish(self._with_diagnostics(self.snapshot()))
         except Exception as e:
             logger.warning(f"Publishing Discord actual state failed: {e}")
 

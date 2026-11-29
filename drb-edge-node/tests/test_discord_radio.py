@@ -156,6 +156,8 @@ async def test_apply_connects_and_reports(env):
     actual = env.published[-1]
     assert actual["applied_seq"] == 1
     assert actual["sessions"] == ["t1"]
+    audio = actual["streams"]["1:11"].pop("audio")
+    assert audio["playing"] in (True, False) and "frames" in audio
     assert actual["streams"] == {"1:11": {"state": "connected", "error": None, "code": None}}
     assert env.mgr.is_connected
     vc = env.guilds[1].voice_client
@@ -343,3 +345,19 @@ async def test_presence_is_cleared_when_voice_is_lost_and_rejoin_fails(env):
     env.guilds[1].channels[11].connect_error = None
     await env.mgr.tick()
     assert _presence(client) == "County"
+
+
+def test_level_meter_reports_peak_and_resets():
+    import struct
+    from app.internal.discord_radio import _LevelMeter
+
+    class Src:
+        def __init__(self, frames): self.frames = list(frames)
+        def read(self): return self.frames.pop(0) if self.frames else b""
+
+    loud = struct.pack("<8h", 16384, 0, 0, 0, 0, 0, 0, 0)
+    m = _LevelMeter(Src([b"\x00" * 16, loud]))
+    m.read(); m.read()
+    r = m.take_report()
+    assert r["frames"] == 2 and r["peak_dbfs"] == -6.0 and r["loud_ago_s"] == 0
+    assert m.take_report()["peak_dbfs"] is None   # window resets per report
