@@ -2,9 +2,12 @@ import ctypes
 import ctypes.util
 import json
 import os
+import re
+import secrets
 import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -240,10 +243,16 @@ def apply(priority: List[str], pins: Optional[Dict[str, str]] = None,
     for m in priority:
         if m not in _COMMANDS:
             raise ValueError(f"Unknown secondary SDR mode: {m!r}")
-    pins = {m: s for m, s in (pins or {}).items() if m in priority and s}
+    global _last_policy
+    all_pins = {m: s for m, s in (pins or {}).items() if s}
+    pins = {m: s for m, s in all_pins.items() if m in priority}
     reserved = [s for s in (reserved or []) if s]
-    devs = devices()
     with _lock:
+        # Boot: the first apply() is the first time pins are known. Every pin
+        # is protected here, enabled service or not, so none is ever orphaned.
+        _last_policy = (all_pins, reserved)
+        anchor_serials(all_pins, reserved)
+        devs = devices()
         for m in running():
             if m not in priority or _indices.get(m) not in _candidates(m, pins, reserved, devs):
                 _stop_one(m)
@@ -286,6 +295,123 @@ def devices() -> List[Dict[str, Any]]:
     for d in out:
         d["duplicate_serial"] = d["serial"] is not None and serials.count(d["serial"]) > 1
     return out
+
+
+# ── Serial anchoring ─────────────────────────────────────────────────────────
+# Cheap dongles ship with the same serial (00000001), and two identical
+# serials can't be told apart, so pinning breaks. On boot and whenever a dongle
+# is plugged in, any FREE dongle whose serial doesn't carry the anchor gets a
+# unique one written to its EEPROM (e.g. DRB3F9A1C). Guards:
+#   * only a dongle nobody holds: rtl_eeprom can't open one that OP25 or a
+#     decoder has claimed, and that failure is what keeps us off it;
+#   * never a serial a service is pinned to, or OP25's own while it is
+#     unique: rewriting would silently break that pin;
+#   * once per dongle per container run: a dongle whose EEPROM won't take the
+#     write is left alone, never retried in a loop.
+ANCHOR = "DRB"
+_ANCHOR_RE = re.compile(r"^DRB[0-9A-F]{6}$")
+_RTL_USB_IDS = {("0bda", "2838"), ("0bda", "2832")}
+_SYS_USB = Path("/sys/bus/usb/devices")
+_HOTPLUG_POLL_S = 5.0
+_REENUMERATE_S = 3.0
+_anchor_tried: set = set()          # old serial + index already attempted
+_last_policy: Optional[tuple] = None  # (pins, reserved) from the last apply()
+
+
+def _new_anchor(taken: set) -> str:
+    while True:
+        s = f"{ANCHOR}{secrets.token_hex(3).upper()}"
+        if s not in taken:
+            return s
+
+
+def _eeprom(index: int, new_serial: Optional[str] = None) -> Optional[str]:
+    """Read (or write, then read back) the serial in a dongle's EEPROM via
+    rtl_eeprom. None when the dongle can't be opened — usually because another
+    process holds it — or the tool failed."""
+    cmd = ["rtl_eeprom", "-d", str(index)] + (["-s", new_serial] if new_serial else [])
+    try:
+        r = subprocess.run(cmd, input="y\n", capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        LOGGER.warning(f"rtl_eeprom on SDR {index} failed to run: {e}")
+        return None
+    m = re.findall(r"Serial number:\s*(\S+)", r.stdout + r.stderr)
+    if r.returncode != 0 or not m:
+        return None
+    return m[-1]   # with -s, rtl_eeprom prints the current then the new config
+
+
+def _reenumerate(old_serial: str) -> None:
+    """Make the kernel re-read a rewritten dongle's descriptors (a soft
+    unplug/replug through sysfs). Only dongles with the old serial that no
+    process has claimed are touched, so OP25's live dongle is never reset."""
+    for dev in _SYS_USB.glob("[0-9]*"):
+        try:
+            if ":" in dev.name:
+                continue
+            ids = ((dev / "idVendor").read_text().strip(), (dev / "idProduct").read_text().strip())
+            if ids not in _RTL_USB_IDS or (dev / "serial").read_text().strip() != old_serial:
+                continue
+            drivers = {(i / "driver").resolve().name for i in dev.glob(dev.name + ":*") if (i / "driver").exists()}
+            if "usbfs" in drivers:       # claimed through libusb — in use
+                continue
+            (dev / "authorized").write_text("0")
+            time.sleep(0.5)
+            (dev / "authorized").write_text("1")
+        except Exception as e:
+            LOGGER.warning(f"Could not re-enumerate USB device {dev.name}: {e}")
+
+
+def anchor_serials(pins: Dict[str, str], reserved: List[str],
+                   devs: Optional[List[Dict[str, Any]]] = None) -> List[str]:
+    """Give every free, un-anchored, unpinned dongle a unique anchored serial.
+    Returns the new serials written. Callers hold _lock."""
+    devs = devices() if devs is None else devs
+    serials = [d["serial"] for d in devs]
+    protected = {s for s in pins.values() if s} | {s for s in reserved if s and serials.count(s) == 1}
+    busy = {_indices[m] for m in running() if m in _indices}
+    written = []
+    for d in devs:
+        old = d["serial"] or ""
+        key = (old, d["index"])
+        if _ANCHOR_RE.match(old) or old in protected or d["index"] in busy or key in _anchor_tried:
+            continue
+        _anchor_tried.add(key)
+        if _eeprom(d["index"]) is None:
+            continue                     # held by OP25 (or unreadable) — leave it
+        new = _new_anchor(set(serials) | set(written))
+        if _eeprom(d["index"], new) != new:
+            LOGGER.warning(f"SDR {d['index']} (serial {old!r}) did not take anchored serial {new} — leaving it")
+            continue
+        LOGGER.info(f"SDR {d['index']}: serial {old!r} -> {new} (anchored)")
+        written.append(new)
+        _reenumerate(old)
+    if written:
+        time.sleep(_REENUMERATE_S)
+    return written
+
+
+def _hotplug_watcher() -> None:
+    """Re-run anchoring when the set of dongles changes. Waits for the first
+    apply(), which carries the pins/reserved needed to anchor safely."""
+    seen = None
+    while True:
+        try:
+            devs = devices()
+            now = sorted((d["index"], d["serial"]) for d in devs)
+            if _last_policy is not None and now != seen:
+                with _lock:
+                    _anchor_tried.clear()   # a plugged-in dongle gets its own try
+                    if anchor_serials(*_last_policy, devs=devs):
+                        now = sorted((d["index"], d["serial"]) for d in devices())
+                seen = now
+        except Exception as e:
+            LOGGER.warning(f"SDR hotplug watcher: {e}")
+        time.sleep(_HOTPLUG_POLL_S)
+
+
+def start_hotplug_watcher() -> None:
+    threading.Thread(target=_hotplug_watcher, name="sdr-hotplug", daemon=True).start()
 
 
 def _index_of(serial: str, devs: List[Dict[str, Any]]) -> Optional[int]:

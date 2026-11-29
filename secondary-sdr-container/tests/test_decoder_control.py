@@ -82,3 +82,96 @@ def test_reordering_hands_the_spare_to_the_new_top_pick(fake):
 def test_pinned_lower_priority_still_runs_when_top_pick_has_no_dongle(fake):
     # AIS ranked first but its only candidate is ADS-B's pinned antenna dongle.
     assert _apply(fake, ["ais", "adsb"], {"adsb": "69420"}) == {"adsb": 0}
+
+
+# ---------------------------------------------------------------------------
+# Serial anchoring — duplicate 00000001 dongles get unique EEPROM serials
+# ---------------------------------------------------------------------------
+
+DUP = [
+    {"index": 0, "serial": "00000001", "name": "RTL", "duplicate_serial": True},
+    {"index": 1, "serial": "00000001", "name": "RTL", "duplicate_serial": True},
+]
+
+
+class FakeEeprom:
+    """rtl_eeprom stand-in: `busy` indices can't be opened (OP25 holds them)."""
+
+    def __init__(self, busy=(), sticks=True):
+        self.busy, self.sticks, self.writes = set(busy), sticks, []
+
+    def __call__(self, index, new_serial=None):
+        if index in self.busy:
+            return None
+        if new_serial:
+            self.writes.append((index, new_serial))
+            return new_serial if self.sticks else "00000001"
+        return "00000001"
+
+
+@pytest.fixture
+def eeprom():
+    dc._anchor_tried.clear()
+    with patch.object(dc, "running", return_value=[]), \
+         patch.object(dc, "_reenumerate"), \
+         patch.object(dc.time, "sleep"):
+        yield
+
+
+def _anchor(fake_eeprom, devs, pins=None, reserved=None):
+    with patch.object(dc, "_eeprom", side_effect=fake_eeprom):
+        return dc.anchor_serials(pins or {}, reserved or [], devs=devs)
+
+
+def test_free_duplicate_gets_an_anchored_serial_and_op25s_is_left(eeprom):
+    e = FakeEeprom(busy={0})                  # OP25 holds index 0
+    written = _anchor(e, DUP, reserved=["00000001"])
+    assert [i for i, _ in e.writes] == [1]
+    assert len(written) == 1 and dc._ANCHOR_RE.match(written[0])
+
+
+def test_anchored_serials_are_never_rewritten(eeprom):
+    e = FakeEeprom()
+    _anchor(e, [{"index": 0, "serial": "DRB3F9A1C"}, {"index": 1, "serial": "DRB000001"}])
+    assert e.writes == []
+
+
+def test_pinned_and_unique_op25_serials_are_protected(eeprom):
+    e = FakeEeprom()
+    devs = [{"index": 0, "serial": "69420"}, {"index": 1, "serial": "12345"}]
+    _anchor(e, devs, pins={"adsb": "69420"}, reserved=["12345"])
+    assert e.writes == []
+
+
+def test_a_dongle_a_decoder_holds_is_skipped(eeprom):
+    e = FakeEeprom()
+    with patch.object(dc, "running", return_value=["adsb"]), patch.dict(dc._indices, {"adsb": 1}, clear=True):
+        _anchor(e, DUP)
+    assert [i for i, _ in e.writes] == [0]
+
+
+def test_two_free_duplicates_get_different_serials(eeprom):
+    written = _anchor(FakeEeprom(), DUP)
+    assert len(written) == 2 and written[0] != written[1]
+
+
+def test_a_dongle_that_wont_take_the_write_is_not_retried(eeprom):
+    e = FakeEeprom(sticks=False)
+    assert _anchor(e, DUP[:1]) == []
+    _anchor(e, DUP[:1])
+    assert len(e.writes) == 1
+
+
+def test_eeprom_parses_the_new_serial_from_rtl_eeprom_output():
+    out = ("Current configuration:\nSerial number:\t\t00000001\n"
+           "New configuration:\nSerial number:\t\tDRB3F9A1C\nConfiguration successfully written.\n")
+    done = type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+    with patch.object(dc.subprocess, "run", return_value=done) as run:
+        assert dc._eeprom(1, "DRB3F9A1C") == "DRB3F9A1C"
+    assert run.call_args.args[0] == ["rtl_eeprom", "-d", "1", "-s", "DRB3F9A1C"]
+
+
+def test_eeprom_returns_none_when_the_dongle_is_busy():
+    busy = type("R", (), {"returncode": 1, "stdout": "", "stderr": "usb_claim_interface error -6"})()
+    with patch.object(dc.subprocess, "run", return_value=busy):
+        assert dc._eeprom(0) is None

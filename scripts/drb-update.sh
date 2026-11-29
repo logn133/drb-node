@@ -279,11 +279,13 @@ main() {
     result=failed
     log "update FAILED — will retry on the next timer run"
   fi
-  if [ -n "$new_request" ]; then
-    [ "$result" = ok ] && printf '%s' "$new_request" > "$STATE_DIR/last_request"
-    sha="$(git rev-parse HEAD 2>/dev/null || echo '')"
-    checkin "$new_request" "$result" >/dev/null 2>&1 || log "could not report the result to C2"
+  if [ -n "$new_request" ] && [ "$result" = ok ]; then
+    printf '%s' "$new_request" > "$STATE_DIR/last_request"
   fi
+  # Report every update, not just requested ones: an auto-update to a new
+  # release (node-26#49) must move the portal's "Last Update" too.
+  sha="$(git rev-parse HEAD 2>/dev/null || echo '')"
+  checkin "$new_request" "$result" >/dev/null 2>&1 || log "could not report the result to C2"
   [ "$result" = ok ]
 }
 

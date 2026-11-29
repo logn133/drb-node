@@ -23,7 +23,7 @@ RUN apt-get update && \
     apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
         git build-essential cmake pkg-config \
-        librtlsdr-dev libusb-1.0-0-dev libssl-dev zlib1g-dev libzstd-dev libncurses-dev usbutils
+        rtl-sdr librtlsdr-dev libusb-1.0-0-dev libssl-dev zlib1g-dev libzstd-dev libncurses-dev usbutils
 
 # readsb (wiedehopf) — ADS-B decoder. antirez/dump1090 was used here first but
 # has no --write-json at all (it only serves /data.json over --net), so the
