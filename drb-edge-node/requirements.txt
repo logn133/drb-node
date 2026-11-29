@@ -6,6 +6,11 @@ httpx
 # >=2.7: Discord requires DAVE (E2EE) voice since 2026-03-01; 2.7 is the first
 # discord.py with it (the [voice] extra pulls `davey`). Older releases cannot join voice.
 discord.py[voice]>=2.7
+# davey 0.2 moved key updates into prepare/execute_transition, which discord.py
+# 2.7.1 never calls: DAVE never becomes ready and every frame goes out
+# plaintext — bot looks green, listeners hear nothing (node-26#50,
+# Rapptz/discord.py#10548). Lift once discord.py ships the fix.
+davey>=0.1.6,<0.2
 PyNaCl
 python-multipart
 pytest
