@@ -330,21 +330,34 @@ def _new_anchor(taken: set) -> str:
 
 
 def _eeprom(index: int, new_serial: Optional[str] = None) -> Optional[str]:
-    """Read (or write, then read back) the serial in a dongle's EEPROM via
-    rtl_eeprom. None when the dongle can't be opened — usually because another
-    process holds it — or the tool failed."""
-    cmd = ["rtl_eeprom", "-d", str(index)] + (["-s", new_serial] if new_serial else [])
-    try:
-        r = subprocess.run(cmd, input="y\n", capture_output=True, text=True, timeout=20)
-    except Exception as e:
-        LOGGER.warning(f"rtl_eeprom on SDR {index} failed to run: {e}")
+    """Read the serial in a dongle's EEPROM via rtl_eeprom; with `new_serial`,
+    write it and return what a separate read-back then finds. None when the
+    dongle can't be opened (usually another process holds it) or the tool failed.
+
+    rtl_eeprom's exit code is NOT a success signal: a plain read that dumps the
+    whole EEPROM exits 1 (node-26#53 — every anchor attempt in 1.1.9-1.1.12
+    was discarded on that). Success is the dump itself: a "Serial number:" line
+    and no open/claim error."""
+    def run(args: List[str]) -> Optional[str]:
+        try:
+            r = subprocess.run(["rtl_eeprom", "-d", str(index)] + args, input="y\n",
+                               capture_output=True, text=True, timeout=20)
+        except Exception as e:
+            LOGGER.warning(f"rtl_eeprom on SDR {index} failed to run: {e}")
+            return None
+        out = r.stdout + r.stderr
+        m = re.findall(r"Serial number:\s*(\S+)", out)
+        if not m or re.search(r"(?i)failed to open|usb_claim_interface|error writing|no supported devices", out):
+            tail = " | ".join(ln for ln in out.strip().splitlines() if ln.strip())[-300:]
+            LOGGER.warning(f"rtl_eeprom on SDR {index} failed (rc={r.returncode}): {tail}")
+            return None
+        return m[0]   # the current config is printed first
+
+    if new_serial is None:
+        return run([])
+    if run(["-s", new_serial]) is None:
         return None
-    m = re.findall(r"Serial number:\s*(\S+)", r.stdout + r.stderr)
-    if r.returncode != 0 or not m:
-        tail = " | ".join((r.stderr or r.stdout).strip().splitlines()[-3:])
-        LOGGER.warning(f"rtl_eeprom on SDR {index} failed (rc={r.returncode}): {tail[:300]}")
-        return None
-    return m[-1]   # with -s, rtl_eeprom prints the current then the new config
+    return run([])
 
 
 def _reenumerate(old_serial: str) -> None:

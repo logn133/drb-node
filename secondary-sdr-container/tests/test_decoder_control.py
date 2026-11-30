@@ -162,13 +162,32 @@ def test_a_dongle_that_wont_take_the_write_is_not_retried(eeprom):
     assert len(e.writes) == 1
 
 
-def test_eeprom_parses_the_new_serial_from_rtl_eeprom_output():
-    out = ("Current configuration:\nSerial number:\t\t00000001\n"
-           "New configuration:\nSerial number:\t\tDRB3F9A1C\nConfiguration successfully written.\n")
-    done = type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
-    with patch.object(dc.subprocess, "run", return_value=done) as run:
+def _r(rc, out):
+    return type("R", (), {"returncode": rc, "stdout": out, "stderr": ""})()
+
+
+DUMP = "Current configuration:\n__\nSerial number:\t\t{}\nIR endpoint enabled:\tyes\nRemote wakeup enabled:\tno\n__\n"
+
+
+def test_eeprom_read_succeeds_on_a_dump_even_with_exit_code_1():
+    # node-26#53: what Toughny's rtl_eeprom really does on a successful read.
+    with patch.object(dc.subprocess, "run", return_value=_r(1, DUMP.format("00000001"))):
+        assert dc._eeprom(1) == "00000001"
+
+
+def test_eeprom_write_is_confirmed_by_a_separate_read_back():
+    seq = [_r(1, DUMP.format("00000001") + "New configuration:\nSerial number:\t\tDRB3F9A1C\n"
+              "Configuration successfully written.\n"), _r(1, DUMP.format("DRB3F9A1C"))]
+    with patch.object(dc.subprocess, "run", side_effect=seq) as run:
         assert dc._eeprom(1, "DRB3F9A1C") == "DRB3F9A1C"
-    assert run.call_args.args[0] == ["rtl_eeprom", "-d", "1", "-s", "DRB3F9A1C"]
+    assert run.call_args_list[0].args[0] == ["rtl_eeprom", "-d", "1", "-s", "DRB3F9A1C"]
+    assert run.call_args_list[1].args[0] == ["rtl_eeprom", "-d", "1"]
+
+
+def test_eeprom_write_that_did_not_stick_reads_back_the_old_serial():
+    seq = [_r(0, DUMP.format("00000001")), _r(1, DUMP.format("00000001"))]
+    with patch.object(dc.subprocess, "run", side_effect=seq):
+        assert dc._eeprom(1, "DRB3F9A1C") == "00000001"
 
 
 def test_eeprom_returns_none_when_the_dongle_is_busy():
