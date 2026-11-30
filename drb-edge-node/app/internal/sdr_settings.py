@@ -58,12 +58,14 @@ async def pin_op25_device() -> Optional[str]:
 async def apply_secondaries() -> Optional[List[str]]:
     """Start/stop decoders to match the saved priority and pins, never on OP25's dongle."""
     cfg = load_node_config()
-    if not cfg.secondary_sdr_priority:
-        return await secondary_sdr_client.apply([], {}, [])
+    # Pins and OP25's dongle go along even when nothing is enabled: secondary-
+    # sdr protects them from serial anchoring, so an empty policy here would
+    # let it rewrite a dongle a service (or OP25) is pinned to (node-26#53).
     devs = await secondary_sdr_client.devices()
     reserved = [s for s in [op25_serial(cfg, devs)] if s]
-    pins = {m: s for m, s in cfg.sdr_pins.items() if m != "op25"}
-    return await secondary_sdr_client.apply(cfg.secondary_sdr_priority, pins, reserved)
+    pins = {m: s for m, s in cfg.sdr_pins.items() if s}
+    pins.pop("op25", None)
+    return await secondary_sdr_client.apply(cfg.secondary_sdr_priority or [], pins, reserved)
 
 
 async def set_sdr_settings(priority: Optional[Iterable[str]] = None,

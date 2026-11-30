@@ -377,8 +377,11 @@ def anchor_serials(pins: Dict[str, str], reserved: List[str],
         if _ANCHOR_RE.match(old) or old in protected or d["index"] in busy or key in _anchor_tried:
             continue
         _anchor_tried.add(key)
-        if _eeprom(d["index"]) is None:
-            continue                     # held by OP25 (or unreadable) — leave it
+        if _eeprom(d["index"]) is None:  # held by OP25 (or unreadable) — leave it
+            if serials.count(old) > 1:
+                LOGGER.warning(f"SDR {d['index']} (shared serial {old!r}) could not be opened to anchor — "
+                               "in use by another process, or rtl_eeprom failed")
+            continue
         new = _new_anchor(set(serials) | set(written))
         if _eeprom(d["index"], new) != new:
             LOGGER.warning(f"SDR {d['index']} (serial {old!r}) did not take anchored serial {new} — leaving it")

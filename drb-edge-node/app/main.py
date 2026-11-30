@@ -351,10 +351,12 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(3)
 
     # After op25 has claimed its dongle, so the decoders only get the spares.
-    if node_cfg.secondary_sdr_priority:
-        from app.internal.sdr_settings import apply_secondaries
-        logger.info(f"Resuming secondary SDRs (priority={node_cfg.secondary_sdr_priority!r}) after restart.")
-        await apply_secondaries()
+    # Always, even with every service Off: the first apply() is what hands
+    # secondary-sdr the pins it needs before it may fix duplicate dongle
+    # serials (node-26#53 — Toughny sat on two 00000001s because of this).
+    from app.internal.sdr_settings import apply_secondaries
+    logger.info(f"Applying secondary SDR policy (priority={node_cfg.secondary_sdr_priority!r}) after restart.")
+    await apply_secondaries()
 
     heartbeat_task = asyncio.create_task(mqtt_manager.heartbeat_loop())
     from app.internal.telemetry_uplink import telemetry_uplink_loop
