@@ -187,7 +187,7 @@ def _start_one(mode: str, candidates: Optional[List[int]] = None) -> bool:
         LOGGER.info(f"Started secondary SDR decoder mode={mode!r} on SDR index {index} pid={proc.pid}")
         return True
 
-    LOGGER.info(f"Secondary SDR decoder mode={mode!r}: no free SDR left")
+    LOGGER.warning(f"Secondary SDR decoder mode={mode!r}: no free SDR left (candidates={candidates})")
     return False
 
 
@@ -226,7 +226,11 @@ def _candidates(mode: str, pins: Dict[str, str], reserved: List[str], devs: List
     if pins.get(mode):
         idx = _index_of(pins[mode], devs)
         return [] if idx is None else [idx]
-    taken = set(reserved) | {s for m, s in pins.items() if m != mode and s}
+    # A reserved serial shared by several dongles can't say which one OP25
+    # holds; excluding it would exclude them all (Toughny, node-26#53). OP25's
+    # dongle is claimed, so a decoder that tries it fails to open and moves on.
+    serials = [d["serial"] for d in devs]
+    taken = {s for s in reserved if serials.count(s) == 1} | {s for m, s in pins.items() if m != mode and s}
     return [d["index"] for d in devs if d["serial"] not in taken]
 
 
@@ -337,6 +341,8 @@ def _eeprom(index: int, new_serial: Optional[str] = None) -> Optional[str]:
         return None
     m = re.findall(r"Serial number:\s*(\S+)", r.stdout + r.stderr)
     if r.returncode != 0 or not m:
+        tail = " | ".join((r.stderr or r.stdout).strip().splitlines()[-3:])
+        LOGGER.warning(f"rtl_eeprom on SDR {index} failed (rc={r.returncode}): {tail[:300]}")
         return None
     return m[-1]   # with -s, rtl_eeprom prints the current then the new config
 

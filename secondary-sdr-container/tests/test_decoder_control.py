@@ -175,3 +175,12 @@ def test_eeprom_returns_none_when_the_dongle_is_busy():
     busy = type("R", (), {"returncode": 1, "stdout": "", "stderr": "usb_claim_interface error -6"})()
     with patch.object(dc.subprocess, "run", return_value=busy):
         assert dc._eeprom(0) is None
+
+
+def test_shared_reserved_serial_does_not_exclude_every_dongle():
+    # node-26#53 (Toughny): OP25's serial 00000001 is on both dongles.
+    from internal import decoder_control as dc
+    devs = [{"index": 0, "serial": "00000001"}, {"index": 1, "serial": "00000001"}]
+    assert dc._candidates("adsb", {}, ["00000001"], devs) == [0, 1]
+    uniq = [{"index": 0, "serial": "00000001"}, {"index": 1, "serial": "DRB123ABC"}]
+    assert dc._candidates("adsb", {}, ["00000001"], uniq) == [1]
