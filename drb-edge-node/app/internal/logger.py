@@ -16,3 +16,7 @@ for _noisy in ("httpx", "httpcore"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 logger = logging.getLogger("drb-edge-node")
+
+# WARNING+ from every logger in this process, shipped to C2 (node-26#53).
+from app.internal import error_ring  # noqa: E402
+error_ring.install("edge-node")

@@ -3,11 +3,13 @@ from contextlib import asynccontextmanager
 import os
 import routers.op25_controller as op25_controller
 from internal.logger import create_logger
+from internal import error_ring
 from internal.liquidsoap_config_utils import generate_liquid_script
 from models import IcecastConfig
 from config import settings, bind_host
 
 LOGGER = create_logger(__name__)
+_ERRORS = error_ring.install("op25")
 
 
 @asynccontextmanager
@@ -36,6 +38,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 app.include_router(op25_controller.create_op25_router(), prefix="/op25")
+
+
+@app.get("/logs/errors")
+def recent_errors(after: int = 0):
+    """WARNING+ records since `after`, drained by edge-node for C2 (node-26#53)."""
+    return _ERRORS.since(after)
 
 
 if __name__ == "__main__":

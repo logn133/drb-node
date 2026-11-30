@@ -359,12 +359,15 @@ async def lifespan(app: FastAPI):
     heartbeat_task = asyncio.create_task(mqtt_manager.heartbeat_loop())
     from app.internal.telemetry_uplink import telemetry_uplink_loop
     telemetry_task = asyncio.create_task(telemetry_uplink_loop())
+    from app.internal.error_uplink import error_uplink
+    errors_task = asyncio.create_task(error_uplink.loop())
 
     yield  # --- app running ---
 
     logger.info("Edge node shutting down.")
     heartbeat_task.cancel()
     telemetry_task.cancel()
+    errors_task.cancel()
     await metadata_watcher.stop()
     await call_recorder.stop()
     await radio_bot.stop()

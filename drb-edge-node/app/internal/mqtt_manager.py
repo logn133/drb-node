@@ -79,6 +79,7 @@ class MQTTManager:
         self._t_checkin = f"nodes/{nid}/checkin"
         self._t_status = f"nodes/{nid}/status"
         self._t_metadata = f"nodes/{nid}/metadata"
+        self._t_logs = f"nodes/{nid}/logs"
         self._t_commands = f"nodes/{nid}/commands"
         self._t_config = f"nodes/{nid}/config"
         # Discord radio desired state (retained by C2) and our actual state —
@@ -331,6 +332,11 @@ class MQTTManager:
                 logger.debug(f"MQTT offline. Dropping metadata event: {event_type}")
         else:
             self._publish(self._t_metadata, payload, qos=1)
+
+    def publish_logs(self, payload: dict) -> None:
+        """WARNING+ log batch for C2 (node-26#53). The caller keeps entries
+        pending while disconnected, so no offline buffer here."""
+        self._publish(self._t_logs, payload, qos=1)
 
     def publish_discord_actual(self, payload: dict) -> None:
         """What the Discord radio manager is actually doing. Not buffered while
