@@ -89,9 +89,9 @@ ENROLLMENT_TOKEN="${DRB_ENROLLMENT_TOKEN:-}"
 unset DRB_ENROLLMENT_TOKEN   # read once; don't leak it into every child's env
 DASHBOARD_USER="${DRB_DASHBOARD_USERNAME:-admin}"
 DASHBOARD_PASS="${DRB_DASHBOARD_PASSWORD:-}"
-REGISTRY="${DRB_IMAGE_REGISTRY:-git.vpn.cusano.net}"   # D1 (public host)
-DOCKER_ORG="${DRB_DOCKER_ORG:-logan}"
-DOCKER_REPO="${DRB_DOCKER_REPO:-node-26}"
+REGISTRY="${DRB_IMAGE_REGISTRY:-ghcr.io}"   # node-26#53: ghcr primary, Gitea is the updater fallback
+DOCKER_ORG="${DRB_DOCKER_ORG:-logn133}"
+DOCKER_REPO="${DRB_DOCKER_REPO:-drb-node}"
 REGISTRY_USER="${DRB_REGISTRY_USER:-}"
 REGISTRY_PASS="${DRB_REGISTRY_PASS:-}"
 

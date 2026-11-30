@@ -60,6 +60,10 @@ esac
 '''
 STUB_DOCKER = r'''#!/usr/bin/env bash
 echo "docker $*" >> "$STUB/calls"
+case "$*" in *" pull"*)
+  echo "pull-from $IMAGE_REGISTRY/$DOCKER_ORG/$DOCKER_REPO" >> "$STUB/calls"
+  case " ${STUB_PULL_FAIL:-} " in *" $IMAGE_REGISTRY "*) exit 1 ;; esac ;;
+esac
 case "$*" in
   *"config --images"*) echo "reg.example/edge-node:$STUB_PULLED_TAG" ;;
   "image inspect"*) [ -z "${STUB_MISSING_IMAGE:-}" ] || exit 1 ;;
@@ -126,7 +130,7 @@ def _calls(env):
 
 
 def _pulled(calls: str) -> bool:
-    return any(line.startswith("docker compose ") and line.endswith(" pull") for line in calls.splitlines())
+    return any(line.startswith("docker compose ") and " pull" in line for line in calls.splitlines())
 
 
 def test_no_request_means_checkin_only(env):
@@ -192,14 +196,48 @@ def test_refuses_when_git_origin_differs(env):
     assert "docker" not in _calls(env)
 
 
-def test_refuses_when_env_registry_differs(env):
-    (env["inst"] / ".env").write_text(
-        "NODE_ID=node-7\nC2_URL=https://api.example.net\nIMAGE_REGISTRY=evil.example\n"
-    )
+def _pull_sources(calls: str) -> list:
+    return [line.split(" ", 1)[1] for line in calls.splitlines() if line.startswith("pull-from ")]
+
+
+def test_pulls_from_ghcr_first_and_moves_env_to_it(env):
+    # node-26#53: a node installed against the Gitea registry migrates itself.
+    (env["inst"] / ".env").write_text("NODE_ID=node-7\nC2_URL=https://api.example.net\n"
+                                      "IMAGE_REGISTRY=git.vpn.cusano.net\nDOCKER_ORG=logan\nDOCKER_REPO=node-26\n")
+    (env["inst"] / "configs" / "update-requested").write_text("")
+    r = _run(env)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert _pull_sources(_calls(env)) == ["ghcr.io/logn133/drb-node"]
+    e = (env["inst"] / ".env").read_text()
+    assert "IMAGE_REGISTRY=ghcr.io\n" in e and "DOCKER_ORG=logn133\n" in e and "DOCKER_REPO=drb-node\n" in e
+
+
+def test_falls_back_to_gitea_when_ghcr_lacks_images(env):
+    env["env"]["STUB_PULL_FAIL"] = "ghcr.io"
+    (env["inst"] / "configs" / "update-requested").write_text("")
+    r = _run(env)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert _pull_sources(_calls(env)) == ["ghcr.io/logn133/drb-node", "git.vpn.cusano.net/logan/node-26"]
+    assert "IMAGE_REGISTRY=git.vpn.cusano.net\n" in (env["inst"] / ".env").read_text()
+    assert (env["stub"] / "head").read_text().strip() == NEW
+
+
+def test_no_source_has_images_changes_nothing_and_reports_why(env):
+    env["env"]["STUB_PULL_FAIL"] = "ghcr.io git.vpn.cusano.net"
     (env["inst"] / "configs" / "update-requested").write_text("")
     r = _run(env)
     assert r.returncode != 0
-    assert not _pulled(_calls(env))
+    assert (env["stub"] / "head").read_text().strip() != NEW
+    report = [line for line in _calls(env).splitlines() if '"result":"failed"' in line]
+    assert report and "not available from any source" in report[-1]
+
+
+def test_custom_env_registry_is_tried_last_never_first(env):
+    (env["inst"] / ".env").write_text("NODE_ID=node-7\nC2_URL=https://api.example.net\n"
+                                      "IMAGE_REGISTRY=evil.example\nDOCKER_ORG=x\nDOCKER_REPO=y\n")
+    (env["inst"] / "configs" / "update-requested").write_text("")
+    _run(env)
+    assert _pull_sources(_calls(env))[0] == "ghcr.io/logn133/drb-node"
 
 
 def test_non_https_repo_in_conf_is_rejected(env):
@@ -232,7 +270,7 @@ def test_pins_images_and_pulls_before_checkout(env):
     r = _run(env)
     assert r.returncode == 0, r.stderr + r.stdout
     lines = _calls(env).splitlines()
-    pull = next(i for i, ln in enumerate(lines) if ln.startswith("docker compose ") and ln.endswith(" pull"))
+    pull = next(i for i, ln in enumerate(lines) if ln.startswith("docker compose ") and " pull" in ln)
     checkout = next(i for i, ln in enumerate(lines) if ln.startswith("git") and " checkout " in ln)
     assert pull < checkout, "images must be pulled before the new code is checked out"
     dotenv = (env["inst"] / ".env").read_text()

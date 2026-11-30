@@ -21,8 +21,10 @@
 #     command — "nightly" maps to REF=latest and "stable" to the highest
 #     promoted vN tag, both on the configured repo. The MQTT sentinel's
 #     content is never read.
-#   * git origin must equal the configured REPO_URL (https only) and the .env
-#     IMAGE_REGISTRY must equal the configured REGISTRY, or nothing runs.
+#   * git origin must equal the configured REPO_URL (https only), or nothing
+#     runs. Images come from a fixed list of sources hardcoded in do_update()
+#     (ghcr.io first, Gitea as fallback); the one that had them is written to
+#     .env. /etc/drb/updater.conf REGISTRY is no longer consulted for pulls.
 #   * Node credentials go to curl via a 0600 header file, never argv.
 #   * C2 must be https.
 #   * Release tags must be SSH-signed by a key in the root-owned allowed-
@@ -46,6 +48,13 @@ set -euo pipefail
 # Versions are MAJOR.MINOR.PATCH and every comparison is per field, as
 # integers: 1.10.0 > 1.9.3. Never string or float order ("1.10" < "1.9" as a
 # float, "1.10.0" < "1.9.3" as a string).
+_env_set() {  # _env_set FILE KEY VALUE — replace or append KEY=VALUE, keep the file's inode/mode
+  local tmp; tmp="$(mktemp)" || return 1
+  awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { if (!d) print k "=" v; d = 1; next } { print }
+    END { if (!d) print k "=" v }' "$1" > "$tmp" && cat "$tmp" > "$1"
+  local rc=$?; rm -f "$tmp"; return $rc
+}
+
 semver_sort() { sort -t. -k1,1n -k2,2n -k3,3n; }
 
 semver_gt() {  # semver_gt A B -> true when A is newer than B
@@ -130,7 +139,11 @@ main() {
   local LOCK="${DRB_UPDATER_LOCK:-/run/drb-update.lock}"
 
   log()  { printf 'drb-update: %s\n' "$*"; }
-  err()  { printf 'drb-update: ERROR: %s\n' "$*" >&2; }
+  err()  {
+    printf 'drb-update: ERROR: %s\n' "$*" >&2
+    # The last failure's reason, sent to C2 so the portal can say WHY.
+    [ -d "${STATE_DIR:-}" ] && printf '%s' "$*" | head -c 300 > "$STATE_DIR/last_error" 2>/dev/null || true
+  }
   conf() { grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2- || true; }
 
   [ -r "$CONF" ] || { err "$CONF missing — re-run install.sh"; return 1; }
@@ -197,15 +210,19 @@ main() {
     local body
     # Host facts for the signing rollout (node-26#17): lets the portal find
     # nodes whose git is too old to verify release signatures.
-    local osc gitv sig
+    local osc gitv sig uerr=""
+    [ "$2" = failed ] && uerr="$(cat "$STATE_DIR/last_error" 2>/dev/null || true)"
     osc="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
     gitv="$(git --version 2>/dev/null | sed -n 's/^git version \([0-9][0-9A-Za-z._-]*\).*/\1/p')"
     if ! can_verify_ssh_sigs; then sig=unsigned_old_git
     elif signing_enforced; then sig=enforced
     else sig=unsigned_no_key; fi
     body="$(jq -nc --arg sha "$sha" --arg a "$1" --arg r "$2" \
-      --arg osc "$osc" --arg gitv "$gitv" --arg sig "$sig" \
+      --arg osc "$osc" --arg gitv "$gitv" --arg sig "$sig" --arg uerr "$uerr" \
+      --arg reg "$(envget IMAGE_REGISTRY)" \
       '{sha:$sha, signing:$sig} + (if $osc != "" then {os_codename:$osc} else {} end)
+                  + (if $reg != "" then {registry:$reg} else {} end)
+                  + (if $uerr != "" then {error:$uerr} else {} end)
                   + (if $gitv != "" then {git_version:$gitv} else {} end)
                   + (if $a != "" then {applied_request_at:$a} else {} end)
                   + (if $r != "" then {result:$r} else {} end)')"
@@ -273,6 +290,7 @@ main() {
   # ── Update ─────────────────────────────────────────────────────────────
   log "updating ($reason) — repo $REPO_URL @ $REF"
   local result=ok
+  rm -f "$STATE_DIR/last_error"
   if do_update; then
     log "update complete: $(git rev-parse --short HEAD)"
   else
@@ -294,7 +312,8 @@ do_update() {
   [ "$origin" = "$REPO_URL" ] || { err "git origin '$origin' != configured '$REPO_URL' — refusing"; return 1; }
 
   # --force: a moved release tag (v1) must replace the local copy.
-  git -c protocol.allow=never -c protocol.https.allow=always fetch --force --tags --prune origin || return 1
+  git -c protocol.allow=never -c protocol.https.allow=always fetch --force --tags --prune origin \
+    || { err "git fetch from $REPO_URL failed"; return 1; }
 
   local target
   target="$(resolve_target "$REF")" \
@@ -311,10 +330,17 @@ do_update() {
     err "target ${new:0:12} is not ahead of installed ${old:0:12} — refusing a rollback"; return 1
   fi
 
-  local env_registry
-  env_registry="$(grep -E '^IMAGE_REGISTRY=' .env | head -1 | cut -d= -f2- | tr -d '"' || true)"
-  [ "${env_registry:-git.vpn.cusano.net}" = "$REGISTRY" ] \
-    || { err ".env IMAGE_REGISTRY '$env_registry' != configured '$REGISTRY' — refusing"; return 1; }
+  # Image sources, tried in order (node-26#53, server-26#318). Hardcoded here,
+  # never taken from C2 or the target commit. Every image is pinned to the
+  # git tree hash of its own source, so both sources serve the same build.
+  # ghcr.io is primary: the home-uplink Gitea registry is a fallback only.
+  local -a SOURCES=("ghcr.io logn133 drb-node" "git.vpn.cusano.net logan node-26")
+  local env_src
+  env_src="$(envget IMAGE_REGISTRY) $(envget DOCKER_ORG) $(envget DOCKER_REPO)"
+  if [ "$env_src" != "  " ] && ! printf '%s\n' "${SOURCES[@]}" | grep -qxF "$env_src"; then
+    # A custom install's own registry: tried, but last, after the official two.
+    [[ "$env_src" =~ ^[A-Za-z0-9.:-]+\ [A-Za-z0-9._-]+\ [A-Za-z0-9._/-]+$ ]] && SOURCES+=("$env_src")
+  fi
 
   # Image pins for the TARGET commit (node-26#19): each image is tagged with
   # the git tree hash of its own source directory, so the images always match
@@ -337,22 +363,34 @@ do_update() {
     # target's own compose file means a failed pull changes nothing. It is
     # written next to the real one so its relative paths (.env, env_file,
     # build contexts) resolve exactly the same way.
-    local tfile="$INSTALL_DIR/.drb-update-compose.yml" pulled=0
-    git show "$new:docker-compose.yml" > "$tfile" || { rm -f "$tfile"; return 1; }
+    local tfile="$INSTALL_DIR/.drb-update-compose.yml" pulled="" src tried=""
+    git show "$new:docker-compose.yml" > "$tfile" || { rm -f "$tfile"; err "could not read docker-compose.yml at ${new:0:12}"; return 1; }
     local -a tc=(-f "$tfile" --project-directory "$INSTALL_DIR")
-    (
-      if [ "$pin" = 1 ]; then
-        while IFS= read -r l; do export "$l"; done < <(drb_image_tags "$INSTALL_DIR" "$new")
-      fi
-      docker compose "${tc[@]}" pull || exit 1
-      if [ "$pin" = 1 ]; then drb_images_present "${tc[@]}" || exit 1; fi
-    ) && pulled=1
+    for src in "${SOURCES[@]}"; do
+      local s_reg s_org s_repo
+      read -r s_reg s_org s_repo <<< "$src"
+      if (
+        export IMAGE_REGISTRY="$s_reg" DOCKER_ORG="$s_org" DOCKER_REPO="$s_repo"
+        if [ "$pin" = 1 ]; then
+          while IFS= read -r l; do export "$l"; done < <(drb_image_tags "$INSTALL_DIR" "$new")
+        fi
+        docker compose "${tc[@]}" pull --quiet || exit 1
+        if [ "$pin" = 1 ]; then drb_images_present "${tc[@]}" || exit 1; fi
+      ); then pulled="$src"; break; fi
+      log "images for ${new:0:12} not available from $s_reg/$s_org/$s_repo — trying the next source"
+      tried="$tried $s_reg"
+    done
     rm -f "$tfile"
-    [ "$pulled" = 1 ] || { err "images for ${new:0:12} are not available — nothing changed (CI may still be building them; the 'Release images' workflow publishes any that are missing)"; return 1; }
+    [ -n "$pulled" ] || { err "images for ${new:0:12} not available from any source (tried:$tried) — nothing changed"; return 1; }
+    read -r s_reg s_org s_repo <<< "$pulled"
+    # Run what was pulled: the .env names the source that actually had it.
+    _env_set "$INSTALL_DIR/.env" IMAGE_REGISTRY "$s_reg" && _env_set "$INSTALL_DIR/.env" DOCKER_ORG "$s_org" \
+      && _env_set "$INSTALL_DIR/.env" DOCKER_REPO "$s_repo" || { err "could not write image source to .env"; return 1; }
+    [ "$s_reg" = "${SOURCES[0]%% *}" ] || log "WARNING: running images from fallback source $s_reg"
   fi
 
   if [ "$old" != "$new" ]; then
-    git -c advice.detachedHead=false checkout --force --detach "$new" || return 1
+    git -c advice.detachedHead=false checkout --force --detach "$new" || { err "git checkout ${new:0:12} failed"; return 1; }
     log "checked out $REF: ${old:0:12} -> ${new:0:12}"
     # Units/conf may have changed with the new scripts.
     bash scripts/install-updater.sh --refresh || log "unit refresh failed (continuing with the old units)"
@@ -368,11 +406,11 @@ do_update() {
   printf 'DRB_VERSION=%s\n' "${ver:-untagged}" >> "$INSTALL_DIR/.env"
 
   if [ "$BUILD" = 1 ]; then
-    docker compose build || return 1   # tags the local builds with the same pins
+    docker compose build || { err "docker compose build failed"; return 1; }   # tags the local builds with the same pins
   fi
   # --force-recreate: app code is bind-mounted from the checkout (install.sh
   # D3), so a code-only change also needs every container restarted.
-  docker compose up -d --no-build --force-recreate --remove-orphans || return 1
+  docker compose up -d --no-build --force-recreate --remove-orphans || { err "docker compose up failed"; return 1; }
 
   # Drop pinned images this node no longer runs. `image prune` only removes
   # dangling images, and every previous src- tag is still tagged. `image rm`
