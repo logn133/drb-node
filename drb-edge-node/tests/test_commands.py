@@ -69,7 +69,7 @@ def test_unknown_type_gets_an_explicit_unsupported(ex):
 def test_bad_params_and_extra_keys_unsupported(ex):
     assert states(run(ex, _env("cmd-00000002", "restart_service", {"service": "rm -rf /"}))) == ["unsupported"]
     assert states(run(ex, _env("cmd-00000003", "request_clean", {"x": 1}))) == ["unsupported"]
-    assert states(run(ex, _env("cmd-00000004", "pull_logs", {"source": "journal", "lines": 9999}))) == ["unsupported"]
+    assert states(run(ex, _env("cmd-00000004", "pull_logs", {"source": "host", "lines": 9999}))) == ["unsupported"]
 
 
 def test_nonce_reuse_under_new_id_is_refused(ex):
@@ -111,13 +111,19 @@ def test_result_is_redacted_and_size_capped(ex, monkeypatch):
     assert "SECRETSECRET12" not in res and len(res) < C.MAX_RESULT_CHARS + 50
 
 
-def test_reboot_without_host_agent_files_a_request(ex, tmp_path):
+def test_reboot_without_host_agent_fails_clearly(ex):
+    out = run(ex, _env(ctype="reboot"))
+    assert states(out)[-1] == "failed" and "host agent" in out[-1]["error"]
+
+
+def test_reboot_hands_request_to_host_agent(ex, tmp_path, monkeypatch):
+    from app.internal import hostd_client
+    monkeypatch.setattr(hostd_client, "RESULTS_DIR", tmp_path)
+    (tmp_path / "hostd" / "requests").mkdir(parents=True)
     out = run(ex, _env(ctype="reboot"))
     assert states(out)[-1] == "done"
-    assert len(list((tmp_path / "host-requests").glob("*.json"))) == 1
+    assert len(list((tmp_path / "hostd" / "requests").glob("*.req"))) == 1
 
 
-def test_host_verbs_reject_unlisted_verb_and_param():
-    from app.internal import host_request
-    assert host_request.submit("rm", None) is None
-    assert host_request.submit("restart_container", "a b; ls") is None
+def test_unlisted_service_is_unsupported(ex):
+    assert states(run(ex, _env("cmd-00000005", "restart_service", {"service": "liquidsoap"}))) == ["unsupported"]

@@ -30,14 +30,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from app.config import settings
-from app.internal import host_request
+from app.internal import hostd_client
 from app.internal.error_ring import redact
 from app.internal.logger import logger
 
 MAX_RESULT_CHARS = 8000
 MAX_LOG_ENTRIES = 200
-SERVICES = ("op25", "secondary-sdr", "liquidsoap", "icecast", "edge-node")
-LOG_SOURCES = ("edge-node", "op25", "secondary-sdr", "journal", "dmesg")
+SERVICES = hostd_client.SERVICES
+LOG_SOURCES = ("edge-node", "op25", "secondary-sdr", "host")
 MAX_LOG_LINES = 200
 TERMINAL = ("done", "failed", "unsupported", "expired")
 
@@ -97,18 +97,33 @@ async def _h_restart_service(p: dict) -> Any:
         await asyncio.sleep(2)
         await op25_client.start()
         return "op25 restarted"
-    return await _host("restart_container", p["service"])
+    if p["service"] == "edge-node":
+        # Kills this very process; the host result can never be read back.
+        # C2 re-sends and the persisted log answers "done" via the replay path.
+        return await _host("restart-service", "edge-node", wait=False)
+    return await _host("restart-service", p["service"])
 
 
 async def _h_run_diagnostics(p: dict) -> Any:
     from app.internal import diagnostics
-    return await diagnostics.collect()
+    out = await diagnostics.collect()
+    if hostd_client.available():
+        try:
+            rid = hostd_client.submit("diagnostics")
+            res = await _wait(rid, 20)
+            out["host_bundle"] = (hostd_client.read_artifact(res, 6000) if res else None) or "host agent gave no bundle"
+        except Exception as e:  # noqa: BLE001 - the local half is still worth returning
+            out["host_bundle"] = f"error: {type(e).__name__}: {e}"[:200]
+    else:
+        out["host_bundle"] = "host agent not installed on this node"
+    return out
 
 
 async def _h_pull_logs(p: dict) -> Any:
     src, lines = p["source"], p["lines"]
-    if src in ("journal", "dmesg"):
-        return await _host(src, None)
+    if src == "host":
+        # The host agent's diagnostics bundle carries the journal/dmesg/docker tails.
+        return await _host("diagnostics", "", artifact=True)
     from app.internal import error_ring
     if src == "edge-node":
         entries = error_ring.install("edge-node").since(0)["entries"]
@@ -141,21 +156,37 @@ async def _h_request_clean(p: dict) -> Any:
 
 
 async def _h_reboot(p: dict) -> Any:
-    return await _host("reboot", None, wait=False)
+    return await _host("reboot", "", wait=False)
 
 
-async def _host(verb: str, param: Optional[str], wait: bool = True) -> Any:
-    rid = host_request.submit(verb, param)
-    if rid is None:
-        raise RuntimeError(f"host request '{verb}' could not be written")
+async def _wait(rid: str, timeout: float) -> Optional[dict]:
+    waited = 0.0
+    while waited < timeout:
+        res = hostd_client.result(rid)
+        if res is not None:
+            return res
+        await asyncio.sleep(1.0)
+        waited += 1.0
+    return None
+
+
+async def _host(verb: str, arg: str, wait: bool = True, artifact: bool = False) -> Any:
+    if not hostd_client.available():
+        raise RuntimeError("the host agent is not installed on this node yet (it arrives with the next update)")
+    try:
+        rid = hostd_client.submit(verb, arg)
+    except (ValueError, OSError) as e:
+        raise RuntimeError(f"host request '{verb}' refused: {e}")
     if not wait:
         return f"'{verb}' handed to the host agent"
-    res = await host_request.wait_result(rid)
+    res = await _wait(rid, 30)
     if res is None:
-        raise RuntimeError("the host agent did not answer (not installed, or this node predates it)")
-    if not res.get("ok"):
-        raise RuntimeError(str(res.get("output") or "host agent reported failure"))
-    return res.get("output", "ok")
+        raise RuntimeError("the host agent did not answer in time")
+    if res.get("status") != "ok":
+        raise RuntimeError(f"host agent: {res.get('status')}: {res.get('message')}")
+    if artifact:
+        return hostd_client.read_artifact(res) or res.get("message", "ok")
+    return res.get("message", "ok")
 
 
 HANDLERS: Dict[str, tuple] = {
