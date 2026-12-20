@@ -52,7 +52,7 @@ case "$1" in
   verify-tag) grep -qxF "${2#refs/tags/}" "$STUB/signed" 2>/dev/null ;;
   tag)
     if [ "$2" = --points-at ]; then
-      if [ "$3" = HEAD ]; then cat "$STUB/tags_head" 2>/dev/null; else cat "$STUB/tags_new" 2>/dev/null; fi
+      if [ "$3" = HEAD ] || [ "$3" = "$STUB_OLD" ]; then cat "$STUB/tags_head" 2>/dev/null; else cat "$STUB/tags_new" 2>/dev/null; fi
     else cat "$STUB/tags_all" 2>/dev/null; fi
     exit 0 ;;
   *) exit 0 ;;
@@ -66,8 +66,13 @@ case "$*" in *" pull"*)
 esac
 case "$*" in
   *"config --images"*) echo "reg.example/edge-node:$STUB_PULLED_TAG" ;;
-  "image inspect"*) [ -z "${STUB_MISSING_IMAGE:-}" ] || exit 1 ;;
+  "image inspect"*) [ -z "${STUB_MISSING_IMAGE:-}" ] || exit 1
+                    [ -z "${STUB_MISSING_AFTER_UP:-}" ] || [ ! -e "$STUB/upped" ] || exit 1 ;;
   "info"*) echo "${STUB_DOCKER_ROOT:-}" ;;
+  *"ps -a -q"*) printf '%s\n' ${STUB_PS:-c1 c2} ;;
+  "inspect"*) echo "${STUB_INSPECT:-running healthy}" ;;
+  *" up "*) touch "$STUB/upped"; [ -z "${STUB_UP_FAIL:-}" ] || exit 1
+            [ -z "${STUB_UP_FAIL_ONCE:-}" ] || [ -e "$STUB/up_done" ] || { touch "$STUB/up_done"; echo "up-failed-once" >> "$STUB/calls"; exit 1; } ;;
   "images"*) printf '%s\n' ${STUB_IMAGES:-} ;;
 esac
 exit 0
@@ -111,8 +116,9 @@ def env(tmp_path):
     e = dict(os.environ)
     e.update({
         "PATH": f"{bindir}:{os.environ['PATH']}",
-        "STUB": str(stub), "STUB_NEW": NEW, "STUB_ORIGIN": REPO,
+        "STUB": str(stub), "STUB_NEW": NEW, "STUB_OLD": OLD, "STUB_ORIGIN": REPO,
         "STUB_TREE": TREE, "STUB_REPO": str(REPO_ROOT), "STUB_PULLED_TAG": f"src-{TREE}",
+        "DRB_UPDATER_HEALTH_WAIT": "0", "DRB_UPDATER_HEALTH_STEP": "0",
         "DRB_UPDATER_CONF": str(conf),
         "DRB_UPDATER_STATE": str(tmp_path / "state"),
         "DRB_UPDATER_LOCK": str(tmp_path / "lock"),
@@ -145,7 +151,8 @@ def test_no_request_means_checkin_only(env):
 
 
 def test_c2_request_updates_once_and_reports(env):
-    (env["stub"] / "response").write_text(json.dumps({"update_requested_at": "2026-10-04T12:00:00+00:00"}))
+    (env["stub"] / "response").write_text(json.dumps(
+        {"update_requested_at": "2026-10-04T12:00:00+00:00", "last_checkin_age_s": 1.0}))
     r = _run(env)
     assert r.returncode == 0, r.stderr + r.stdout
     calls = _calls(env)
@@ -173,7 +180,9 @@ def test_mqtt_sentinel_triggers_update_and_is_consumed(env):
 
 def test_update_prunes_build_cache_and_stale_images_after_up(env):
     # node-26#41: the build cache was never pruned and filled node-002's disk.
-    (env["stub"] / "response").write_text(json.dumps({"update_requested_at": "2026-10-04T12:00:00+00:00"}))
+    # Pruning now waits for the health gate to prove the release (WP-3).
+    (env["stub"] / "response").write_text(json.dumps(
+        {"update_requested_at": "2026-10-04T12:00:00+00:00", "last_checkin_age_s": 1.0}))
     assert _run(env).returncode == 0
     lines = _calls(env).splitlines()
     up = next(i for i, ln in enumerate(lines) if ln.startswith("docker compose up -d"))
@@ -672,3 +681,220 @@ def test_compose_caps_every_service_log():
     for name, svc in d["services"].items():
         opts = (svc.get("logging") or {}).get("options") or {}
         assert svc["logging"]["driver"] == "json-file" and opts.get("max-size") and opts.get("max-file"), name
+
+
+# ── Safe updates (remote-ops WP-3) ─────────────────────────────────────────
+STUB_STUB = REPO_ROOT / "scripts" / "drb-update-stub.sh"
+
+
+def _fresh(env, **extra):
+    """C2 answers: update requested, and this node's MQTT check-in is recent."""
+    body = {"update_requested_at": "2026-10-04T12:00:00+00:00", "last_checkin_age_s": 1.0, **extra}
+    (env["stub"] / "response").write_text(json.dumps(body))
+
+
+def _head(env):
+    return (env["stub"] / "head").read_text().strip()
+
+
+def test_healthy_release_becomes_last_known_good_and_old_images_go(env):
+    _fresh(env)
+    r = _run(env)
+    assert r.returncode == 0, r.stderr
+    assert (env["state"] / "last_good").read_text().strip() == NEW
+    assert not (env["state"] / "probation").exists()
+    assert "docker builder prune" in _calls(env)
+
+
+def test_failed_health_gate_rolls_back_to_the_release_it_was_running(env):
+    _fresh(env, last_checkin_age_s=9999.0)            # C2 says: this node is not checking in
+    (env["env"])["STUB_INSPECT"] = "running healthy"
+    r = _run(env)
+    assert _head(env) == OLD                           # back where it was
+    assert "ROLLED BACK" in r.stdout
+    assert (env["state"] / "failed_release").read_text().strip() == NEW
+    assert '"result":"rolled_back"' in _calls(env)
+    assert "docker builder prune" not in _calls(env)  # old images were kept, nothing pruned
+
+
+def test_unhealthy_containers_roll_back_and_up_is_run_for_the_old_release(env):
+    _fresh(env)
+    env["env"]["STUB_INSPECT"] = "restarting none"
+    _run(env)
+    assert _head(env) == OLD
+    ups = [ln for ln in _calls(env).splitlines() if ln.startswith("docker compose up -d")]
+    assert len(ups) == 2                               # new, then the rollback
+
+
+def test_up_failure_also_rolls_back(env):
+    _fresh(env)
+    env["env"]["STUB_UP_FAIL_ONCE"] = "1"
+    _run(env)
+    assert _head(env) == OLD
+    assert '"result":"rolled_back"' in _calls(env)
+
+
+def test_c2_unreachable_keeps_the_release_on_probation_with_old_images(env):
+    # No last_checkin_age_s: C2 cannot confirm. Containers are healthy: do not revert a good release.
+    (env["stub"] / "response").write_text(json.dumps({"update_requested_at": "2026-10-04T12:00:00+00:00"}))
+    r = _run(env)
+    assert r.returncode == 0, r.stderr
+    assert _head(env) == NEW
+    assert (env["state"] / "probation").read_text().strip() == NEW
+    assert "docker builder prune" not in _calls(env)
+    # Next run C2 confirms: proven.
+    (env["stub"] / "response").write_text(json.dumps({"last_checkin_age_s": 2.0}))
+    assert _run(env).returncode == 0
+    assert (env["state"] / "last_good").read_text().strip() == NEW
+    assert not (env["state"] / "probation").exists()
+
+
+def test_probation_release_that_stops_checking_in_is_rolled_back_later(env):
+    (env["stub"] / "response").write_text(json.dumps({"update_requested_at": "2026-10-04T12:00:00+00:00"}))
+    _run(env)
+    (env["stub"] / "response").write_text(json.dumps({"last_checkin_age_s": 5000.0}))
+    _run(env)
+    assert _head(env) == OLD
+
+
+def test_rolled_back_release_is_not_auto_retried_until_something_newer(env):
+    _channel(env, "latest", ["v1.1.9", "v1.2.0"], ["v1.2.0"], ["v1.1.9"])
+    (env["state"]).mkdir(exist_ok=True)
+    (env["state"] / "failed_release").write_text(NEW)
+    r = _run(env)
+    assert "rolled back" in r.stdout and not _pulled(_calls(env))
+
+
+def _signed_stable(env, head_tags):
+    _channel(env, "v1", ["v1"], ["v1"], head_tags)
+    _enforce(env, ["v1"] + head_tags)
+    (env["stub"] / "tags_new").write_text("v1.2.0\n")
+    _fresh(env, last_checkin_age_s=9999.0)       # the new release never checks in
+
+
+def test_rollback_refused_when_previous_release_is_unproven_and_unsigned(env):
+    _signed_stable(env, [])                      # old commit: no signed tag, never recorded good
+    (env["state"]).mkdir(exist_ok=True)
+    (env["state"] / "last_good").write_text("c" * 40)    # some other release was the last proven one
+    r = _run(env)
+    assert _head(env) == NEW and "rollback refused" in (r.stderr + r.stdout)
+    assert '"result":"failed"' in _calls(env)
+
+
+def test_rollback_allowed_to_signed_previous_release(env):
+    _signed_stable(env, ["v1.1.9"])
+    (env["stub"] / "tags_head").write_text("v1.1.9\n")
+    r = _run(env)
+    assert _head(env) == OLD and "ROLLED BACK" in r.stdout
+
+
+def test_rollback_impossible_when_previous_images_are_gone(env):
+    _fresh(env, last_checkin_age_s=9999.0)
+    env["env"]["STUB_MISSING_AFTER_UP"] = "1"    # images vanish once the new release is up
+    r = _run(env)
+    assert _head(env) == NEW and "no longer on this node" in (r.stderr + r.stdout)
+    assert '"result":"failed"' in _calls(env)
+
+
+def test_failed_pull_changes_nothing_and_old_containers_keep_running(env):
+    _fresh(env)
+    env["env"]["STUB_PULL_FAIL"] = "ghcr.io git.example.net git.vpn.cusano.net"
+    r = _run(env)
+    assert r.returncode != 0
+    assert _head(env) == OLD
+    assert not any(ln.startswith("docker compose up") or ln.startswith("docker compose down")
+                   or ln.startswith("docker stop") for ln in _calls(env).splitlines())
+
+
+def test_stale_lock_file_does_not_block_but_a_held_lock_does(env, tmp_path):
+    lock = tmp_path / "lock"
+    lock.write_text("pid 99999 (dead)\n")            # leftover from a crashed run: no flock held
+    r = _run(env)
+    assert "already running" not in r.stdout
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "5"])
+    try:
+        import time
+        time.sleep(0.5)
+        assert "already running" in _run(env).stdout
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_unsigned_release_is_refused_so_never_reaches_the_gate(env):
+    _fresh(env)
+    _enforce(env, [])
+    (env["stub"] / "tags_new").write_text("v1.2.0\n")
+    (env["stub"] / "tags_all").write_text("v1.2.0\n")
+    _run(env)
+    assert _head(env) == OLD and not _pulled(_calls(env))
+
+
+def test_metered_link_defers_the_pull_unless_images_are_local_or_admin_overrides(env):
+    _fresh(env, metered=True)
+    env["env"]["STUB_MISSING_IMAGE"] = "1"
+    r = _run(env)
+    assert r.returncode == 0                           # deferred is not a failure
+    assert not _pulled(_calls(env)) and _head(env) == OLD
+    assert '"result":"deferred"' in _calls(env)
+    assert not (env["state"] / "last_request").exists()  # still pending
+    # Admin's explicit per-node override pulls anyway.
+    _fresh(env, metered=True, allow_metered=True)
+    (env["stub"] / "calls").write_text("")
+    del env["env"]["STUB_MISSING_IMAGE"]
+    assert _run(env).returncode == 0 and _pulled(_calls(env))
+
+
+def test_metered_link_with_images_already_local_costs_nothing(env):
+    _fresh(env, metered=True)
+    assert _run(env).returncode == 0 and _head(env) == NEW
+
+
+def test_invalid_channel_state_like_v1_is_dropped_not_obeyed(env):
+    env["state"].mkdir(exist_ok=True)
+    (env["state"] / "channel").write_text("v1")
+    r = _run(env)
+    assert "ignoring invalid channel state" in r.stdout
+    assert not (env["state"] / "channel").exists()
+
+
+def test_self_test_passes_on_the_real_script(env):
+    r = subprocess.run(["bash", str(SCRIPT), "--self-test"], env=env["env"], capture_output=True, text=True)
+    assert r.stdout.strip() == "DRB_UPDATER_SELFTEST_OK", r.stderr
+
+
+def _stub_env(env):
+    e = dict(env["env"])
+    e["DRB_UPDATER_STATE"] = str(env["state"])
+    return e
+
+
+def _fake_checkout_script(env, body):
+    s = env["inst"] / "scripts"
+    s.mkdir(exist_ok=True)
+    (s / "drb-update.sh").write_text(body)
+    return s / "drb-update.sh"
+
+
+def test_stub_runs_the_checkout_script_and_keeps_a_known_good_copy(env):
+    _fake_checkout_script(env, '#!/bin/bash\n[ "${1:-}" = --self-test ] && { echo DRB_UPDATER_SELFTEST_OK; exit 0; }\necho RAN\n')
+    r = subprocess.run(["bash", str(STUB_STUB)], env=_stub_env(env), capture_output=True, text=True)
+    assert "RAN" in r.stdout and r.returncode == 0
+    assert "RAN" in (env["state"] / "drb-update.good.sh").read_text()
+
+
+def test_stub_falls_back_to_known_good_when_the_checkout_script_is_broken(env):
+    good = _fake_checkout_script(env, '#!/bin/bash\n[ "${1:-}" = --self-test ] && { echo DRB_UPDATER_SELFTEST_OK; exit 0; }\necho GOOD\n')
+    subprocess.run(["bash", str(STUB_STUB)], env=_stub_env(env), capture_output=True, text=True)
+    good.write_text("#!/bin/bash\nif then fi (((\n")                       # a release ships a syntax error
+    r = subprocess.run(["bash", str(STUB_STUB)], env=_stub_env(env), capture_output=True, text=True)
+    assert "GOOD" in r.stdout and "known-good" in r.stderr
+    good.write_text('#!/bin/bash\necho selftest-lies\n')                    # parses, but fails the self-test
+    r = subprocess.run(["bash", str(STUB_STUB)], env=_stub_env(env), capture_output=True, text=True)
+    assert "GOOD" in r.stdout and "selftest-lies" not in r.stdout
+
+
+def test_stub_with_nothing_good_yet_fails_closed_without_running_garbage(env):
+    _fake_checkout_script(env, "#!/bin/bash\n(((\n")
+    r = subprocess.run(["bash", str(STUB_STUB)], env=_stub_env(env), capture_output=True, text=True)
+    assert r.returncode == 1 and "no known-good copy" in r.stderr

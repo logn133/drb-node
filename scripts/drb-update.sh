@@ -39,6 +39,14 @@
 #   * Images are pinned to the checked-out source (node-26#19): each one is
 #     pulled as src-<git tree hash of its build directory>, never :latest.
 #
+#   * Safe updates (remote-ops WP-3): after `compose up` a bounded HEALTH GATE
+#     checks the containers and that C2 sees this node check in. If it fails
+#     the node returns to the release it was JUST running (the one narrow
+#     exception to forward-only, see do_rollback); the previous images are
+#     kept until the new release is proven. The checkout's script is run
+#     through /usr/local/sbin/drb-update-stub (scripts/drb-update-stub.sh),
+#     which falls back to a known-good copy if this file fails its self-test.
+#
 # The whole body is inside main(), called on the last line: bash parses the
 # function completely before running it, so `git checkout` replacing this
 # very file mid-run cannot change what is executing.
@@ -133,6 +141,135 @@ resolve_target() {  # REF -> a ref name git can resolve, or fail
   fi
 }
 
+# ── Health gate and rollback (remote-ops WP-3) ────────────────────────────
+# Test-only overrides, like the other DRB_UPDATER_* paths: not tunables.
+HEALTH_WAIT="${DRB_UPDATER_HEALTH_WAIT:-300}"   # seconds the new release gets to prove itself
+HEALTH_STEP="${DRB_UPDATER_HEALTH_STEP:-10}"
+
+containers_ok() {  # every compose container runs and is not unhealthy/starting/restarting
+  local ids id st h n=0
+  ids="$(docker compose ps -a -q 2>/dev/null)" || return 1
+  for id in $ids; do
+    read -r st h <<< "$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null)"
+    case "$st/$h" in running/none|running/healthy) n=$((n + 1)) ;; *) return 1 ;; esac
+  done
+  [ "$n" -gt 0 ]
+}
+
+c2_fresh() {  # c2_fresh MAX_AGE_S [EXPECTED_VERSION] -> fresh | stale | unknown
+  # C2 computes the age of this node's last MQTT check-in itself (no trust in the
+  # node's clock). unknown = C2 unreachable or too old to say: never a rollback reason.
+  local body age rv
+  body="$(checkin "" "" 2>/dev/null)" || { echo unknown; return; }
+  age="$(printf '%s' "$body" | jq -r '.last_checkin_age_s // empty' 2>/dev/null || true)"
+  [[ "$age" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo unknown; return; }
+  rv="$(printf '%s' "$body" | jq -r '.running_version // empty' 2>/dev/null || true)"
+  if awk -v a="$age" -v m="$1" 'BEGIN{exit !(a < m)}' \
+     && { [ -z "${2:-}" ] || [ "${2:-}" = untagged ] || [ -z "$rv" ] || [ "$rv" = "$2" ]; }; then
+    echo fresh
+  else
+    echo stale
+  fi
+}
+
+health_gate() {  # stdout: ok | bad | unproven. Bounded by HEALTH_WAIT.
+  local t0="$SECONDS" c2=unknown stable=0 ver
+  ver="$(envget DRB_VERSION)"
+  while :; do
+    stable=0
+    if containers_ok && { sleep "$HEALTH_STEP"; containers_ok; }; then
+      stable=1
+      c2="$(c2_fresh $(( SECONDS - GATE_T0 + 5 )) "$ver")"
+      [ "$c2" = fresh ] && { echo ok; return 0; }
+    fi
+    [ $(( SECONDS - t0 )) -ge "$HEALTH_WAIT" ] && break
+    sleep "$HEALTH_STEP"
+  done
+  # Containers fine but C2 cannot say (outage): keep the release, on probation.
+  # Containers fine and C2 says the node is NOT checking in: a real failure.
+  if [ "$stable" = 1 ] && [ "$c2" != stale ]; then echo unproven; else echo bad; fi
+}
+
+prune_superseded() {  # drop images the running release no longer uses (never before it is proven)
+  local keep ref
+  keep="$(grep -E '^DRB_TAG_[A-Z_]+=src-[0-9a-f]{40}$' "$INSTALL_DIR/.env" 2>/dev/null | cut -d= -f2 || true)"
+  if [ -n "$keep" ]; then   # unpinned (pre-#19) release: keep everything
+    docker images --format '{{.Repository}}:{{.Tag}}' | grep -E ':src-[0-9a-f]{40}$' \
+      | while IFS= read -r ref; do
+          grep -qxF "${ref##*:}" <<< "$keep" || docker image rm "$ref" >/dev/null 2>&1 || true
+        done || true
+  fi
+  docker image prune -f >/dev/null 2>&1 || true
+  # node-26#41: BuildKit cache and untagged-but-unused images.
+  docker builder prune -af --filter until=72h >/dev/null 2>&1 || true
+  docker image prune -af --filter until=168h >/dev/null 2>&1 || true
+}
+
+prove_release() {  # this release is healthy: it becomes last-known-good, rollback images can go
+  git rev-parse HEAD > "$STATE_DIR/last_good"
+  rm -f "$STATE_DIR/probation" "$STATE_DIR/prev_pins" "$STATE_DIR/prev_source" "$STATE_DIR/failed_release"
+  prune_superseded
+}
+
+do_rollback() {  # do_rollback -> back to $old, the release this node was running before THIS update
+  # THE ONE EXCEPTION to "forward only" (owner/CISO to ratify): the target is
+  # never taken from C2 or from origin. It is the commit HEAD pointed at when
+  # this very run began (prev_sha, written locally by root before any change),
+  # and it must still be provable: either the updater itself recorded it as
+  # last-known-good, or it carries a tag signed by a pinned key. So an attacker
+  # who can replay an old signed release cannot use this path; they can only
+  # make a node return to what it was running minutes earlier.
+  local tgt="$old" tg ok=0 line
+  [ -n "$tgt" ] && [ "$tgt" != "$new" ] && [ "$(cat "$STATE_DIR/prev_sha" 2>/dev/null)" = "$tgt" ] \
+    || { err "no previous release to return to"; return 1; }
+  git cat-file -e "$tgt^{commit}" 2>/dev/null || { err "rollback impossible: previous release ${tgt:0:12} is gone from the checkout"; return 1; }
+  if signing_enforced; then
+    [ "$(cat "$STATE_DIR/last_good" 2>/dev/null)" = "$tgt" ] && ok=1
+    if [ "$ok" = 0 ]; then
+      for tg in $(git tag --points-at "$tgt" 2>/dev/null | grep -E '^v[0-9]+'); do
+        tag_is_signed "$tg" && { ok=1; break; }
+      done
+    fi
+    [ "$ok" = 1 ] || { err "rollback refused: previous release ${tgt:0:12} is neither proven nor signed"; return 1; }
+  fi
+  local tfile="$INSTALL_DIR/.drb-update-compose.yml" helper="" opin=0 s_reg s_org s_repo
+  read -r s_reg s_org s_repo < "$STATE_DIR/prev_source" 2>/dev/null || true
+  if git cat-file -e "$tgt:scripts/image-tags.sh" 2>/dev/null; then
+    helper="$(git show "$tgt:scripts/image-tags.sh")" && [ -n "$helper" ] && eval "$helper" \
+      && declare -F drb_image_tags drb_images_present drb_pin_image_tags >/dev/null && opin=1
+  fi
+  if [ "$BUILD" != 1 ] && [ "$opin" = 1 ]; then   # the previous images must still be here
+    git show "$tgt:docker-compose.yml" > "$tfile" || { rm -f "$tfile"; err "rollback: could not read the old compose file"; return 1; }
+    if ! ( [ -z "$s_reg" ] || export IMAGE_REGISTRY="$s_reg" DOCKER_ORG="$s_org" DOCKER_REPO="$s_repo"
+           while IFS= read -r line; do export "$line"; done < <(drb_image_tags "$INSTALL_DIR" "$tgt")
+           drb_images_present -f "$tfile" --project-directory "$INSTALL_DIR" ); then
+      rm -f "$tfile"; err "rollback impossible: the previous release's images are no longer on this node"; return 1
+    fi
+    rm -f "$tfile"
+  fi
+  if [ -n "${s_reg:-}" ]; then
+    _env_set "$INSTALL_DIR/.env" IMAGE_REGISTRY "$s_reg" && _env_set "$INSTALL_DIR/.env" DOCKER_ORG "$s_org" \
+      && _env_set "$INSTALL_DIR/.env" DOCKER_REPO "$s_repo" || true
+  fi
+  git -c advice.detachedHead=false checkout --force --detach "$tgt" || { err "rollback: git checkout failed"; return 1; }
+  [ "$opin" = 1 ] && { drb_pin_image_tags "$INSTALL_DIR/.env" "$INSTALL_DIR" "$tgt" || true; }
+  local ver; ver="$(version_at "$tgt")"
+  sed -i '/^DRB_VERSION=/d' "$INSTALL_DIR/.env"; printf 'DRB_VERSION=%s\n' "${ver:-untagged}" >> "$INSTALL_DIR/.env"
+  bash scripts/install-updater.sh --refresh || log "unit refresh failed after rollback (continuing)"
+  if [ "$BUILD" = 1 ]; then docker compose build || log "rollback: docker compose build failed (trying up anyway)"; fi
+  docker compose up -d --no-build --force-recreate --remove-orphans || { err "rollback: docker compose up failed"; return 1; }
+  printf '%s' "$new" > "$STATE_DIR/failed_release"
+  rm -f "$STATE_DIR/probation" "$STATE_DIR/prev_pins" "$STATE_DIR/prev_source"
+  log "ROLLED BACK ${new:0:12} -> ${tgt:0:12}"
+}
+
+selftest() {  # the stub runs this before trusting the checkout's copy of the script
+  local c
+  for c in git jq curl flock docker awk sed mktemp; do command -v "$c" >/dev/null 2>&1 || { echo "missing $c" >&2; return 1; }; done
+  declare -F main do_update health_gate do_rollback resolve_target tag_is_signed >/dev/null || return 1
+  echo DRB_UPDATER_SELFTEST_OK
+}
+
 main() {
   local CONF="${DRB_UPDATER_CONF:-/etc/drb/updater.conf}"
   local STATE_DIR="${DRB_UPDATER_STATE:-/var/lib/drb-update}"
@@ -198,6 +335,8 @@ main() {
     local before after keep img root
     before="$(free_kb_now)"
     keep="$(grep -E '^DRB_TAG_[A-Z_]+=src-[0-9a-f]{40}$' .env 2>/dev/null | cut -d= -f2 || true)"
+    # Until a new release is proven, the previous one's images are its rollback path.
+    [ "$1" = aggressive ] || keep="$keep"$'\n'"$(grep -E '^src-[0-9a-f]{40}$' "$STATE_DIR/prev_pins" 2>/dev/null || true)"
     docker container prune -f --filter 'label!=com.docker.compose.project' >/dev/null 2>&1 || true
     docker builder prune -af >/dev/null 2>&1 || true
     docker image prune -f >/dev/null 2>&1 || true   # dangling: superseded tags, partial pulls
@@ -288,7 +427,7 @@ main() {
     # Host facts for the signing rollout (node-26#17): lets the portal find
     # nodes whose git is too old to verify release signatures.
     local osc gitv sig uerr=""
-    [ "$2" = failed ] && uerr="$(cat "$STATE_DIR/last_error" 2>/dev/null || true)"
+    case "$2" in failed|rolled_back|deferred) uerr="$(cat "$STATE_DIR/last_error" 2>/dev/null || true)" ;; esac
     osc="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
     gitv="$(git --version 2>/dev/null | sed -n 's/^git version \([0-9][0-9A-Za-z._-]*\).*/\1/p')"
     if ! can_verify_ssh_sigs; then sig=unsigned_old_git
@@ -297,11 +436,14 @@ main() {
     body="$(jq -nc --arg sha "$sha" --arg a "$1" --arg r "$2" \
       --arg osc "$osc" --arg gitv "$gitv" --arg sig "$sig" --arg uerr "$uerr" \
       --arg reg "$(envget IMAGE_REGISTRY)" --arg dfree "$(free_kb_now)" \
+      --arg lg "$(cat "$STATE_DIR/last_good" 2>/dev/null || true)" \
+      --arg prob "$([ -e "$STATE_DIR/probation" ] && echo 1 || true)" \
       --arg ca "$clean_applied" --arg cf "$clean_freed" --arg cr "$clean_result" \
       '{sha:$sha, signing:$sig} + (if $osc != "" then {os_codename:$osc} else {} end)
                   + (if ($dfree | test("^[0-9]+$")) then {disk_free_kb:($dfree | tonumber)} else {} end)
                   + (if $cr != "" then {clean_result:$cr, clean_freed_kb:(($cf | tonumber?) // 0)}
                        + (if $ca != "" then {clean_applied_request_at:$ca} else {} end) else {} end)
+                  + (if ($lg | test("^[0-9a-f]{40}$")) then {last_good_sha:$lg, probation:($prob == "1")} else {} end)
                   + (if $reg != "" then {registry:$reg} else {} end)
                   + (if $uerr != "" then {error:$uerr} else {} end)
                   + (if $gitv != "" then {git_version:$gitv} else {} end)
@@ -325,6 +467,25 @@ main() {
     log "HTTPS check-in failed: $(tr -d '\n' < "$tmpd/err" | head -c 200)"
   fi
 
+  # A release left on probation by an earlier run (C2 could not confirm it then):
+  # settle it now that we may be able to. Healthy and seen by C2 -> proven;
+  # containers down or C2 says the node is not checking in -> roll back.
+  if [ -s "$STATE_DIR/probation" ] && [ "$(cat "$STATE_DIR/probation")" = "$(git rev-parse HEAD 2>/dev/null)" ]; then
+    local pv; pv="$(c2_fresh 600 "$(envget DRB_VERSION)")"
+    if [ "$pv" = fresh ] && containers_ok; then
+      log "release on probation is now proven healthy"; prove_release
+    elif [ "$pv" = stale ] || ! containers_ok; then
+      local old new; old="$(cat "$STATE_DIR/prev_sha" 2>/dev/null || true)"; new="$(git rev-parse HEAD)"
+      err "release ${new:0:12} on probation is not healthy"
+      if do_rollback; then
+        sha="$(git rev-parse HEAD)"; checkin "" rolled_back >/dev/null 2>&1 || true
+        return 0
+      fi
+    fi
+  elif [ -e "$STATE_DIR/probation" ]; then
+    rm -f "$STATE_DIR/probation"   # HEAD moved on by hand: nothing to settle
+  fi
+
   # ── Channels ───────────────────────────────────────────────────────────
   # The portal's per-node choice, remembered so an offline C2 doesn't flip a
   # node back to its install-time REF. Anything but the exact words is ignored.
@@ -334,6 +495,23 @@ main() {
     auto_update="$(printf '%s' "$resp" | jq -r 'if .auto_update == false then "false" elif .auto_update == true then "true" else empty end' 2>/dev/null || true)"
     [[ "$channel" =~ ^(stable|nightly)$ ]] && printf '%s' "$channel" > "$STATE_DIR/channel"
     [[ "$auto_update" =~ ^(true|false)$ ]] && printf '%s' "$auto_update" > "$STATE_DIR/auto_update"
+  fi
+  # A legacy/garbled channel file (node-002 once showed `v1`: that is a REF, a
+  # promoted major tag in updater.conf, never a portal channel word). Drop it so
+  # the node follows its installed REF instead of silently ignoring a bad file.
+  if [ -e "$STATE_DIR/channel" ] && ! grep -qxE 'stable|nightly' "$STATE_DIR/channel" 2>/dev/null; then
+    log "ignoring invalid channel state '$(head -c 20 "$STATE_DIR/channel" | tr -dc 'A-Za-z0-9._-')' (expected stable|nightly) — using REF $REF"
+    rm -f "$STATE_DIR/channel"
+  fi
+  # Metered-link guard (set per node in the portal). Remembered across an offline C2.
+  local allow_metered=""
+  if [ -n "${resp:-}" ]; then
+    if [ "$(printf '%s' "$resp" | jq -r '.metered // false' 2>/dev/null || true)" = true ]; then
+      printf true > "$STATE_DIR/metered"
+    else
+      rm -f "$STATE_DIR/metered"
+    fi
+    allow_metered="$(printf '%s' "$resp" | jq -r '.allow_metered // false' 2>/dev/null || true)"
   fi
   channel="$(cat "$STATE_DIR/channel" 2>/dev/null || true)"
   auto_update="$(cat "$STATE_DIR/auto_update" 2>/dev/null || true)"
@@ -377,7 +555,9 @@ main() {
        && target="$(resolve_target "$REF")"; then
       tv="$(version_at "$(git rev-parse "$target^{commit}")")"
       iv="$(version_at HEAD)"
-      if [ -n "$tv" ] && { [ -z "$iv" ] || semver_gt "$tv" "$iv"; }; then
+      if [ -n "$tv" ] && [ "$(git rev-parse "$target^{commit}")" = "$(cat "$STATE_DIR/failed_release" 2>/dev/null || true)" ]; then
+        log "release $tv failed its health gate on this node and was rolled back — waiting for a newer release or a new request"
+      elif [ -n "$tv" ] && { [ -z "$iv" ] || semver_gt "$tv" "$iv"; }; then
         reason="release $tv on $REF (installed ${iv:-untagged})"
       fi
     fi
@@ -392,14 +572,16 @@ main() {
 
   # ── Update ─────────────────────────────────────────────────────────────
   log "updating ($reason) — repo $REPO_URL @ $REF"
-  local result=ok
+  local result=ok rc=0
   rm -f "$STATE_DIR/last_error"
-  if do_update; then
-    log "update complete: $(git rev-parse --short HEAD)"
-  else
-    result=failed
-    log "update FAILED — will retry on the next timer run"
-  fi
+  do_update || rc=$?
+  case "$rc" in
+    0) log "update complete: $(git rev-parse --short HEAD)" ;;
+    3) result=rolled_back; log "update ROLLED BACK to $(git rev-parse --short HEAD) after failing its health gate" ;;
+    4) result=deferred;    log "update DEFERRED: metered link" ;;
+    *) result=failed;      log "update FAILED — will retry on the next timer run" ;;
+  esac
+  # A rollback or a deferral is not "applied": the request stays retryable by a new request/next run.
   if [ -n "$new_request" ] && [ "$result" = ok ]; then
     printf '%s' "$new_request" > "$STATE_DIR/last_request"
   fi
@@ -407,7 +589,7 @@ main() {
   # release (node-26#49) must move the portal's "Last Update" too.
   sha="$(git rev-parse HEAD 2>/dev/null || echo '')"
   checkin "$new_request" "$result" >/dev/null 2>&1 || log "could not report the result to C2"
-  [ "$result" = ok ]
+  [ "$result" = ok ] || [ "$result" = deferred ]
 }
 
 do_update() {
@@ -431,6 +613,15 @@ do_update() {
   # code with a known hole. A real rollback is a new signed release.
   if signing_enforced && [ "$old" != "$new" ] && ! git merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
     err "target ${new:0:12} is not ahead of installed ${old:0:12} — refusing a rollback"; return 1
+  fi
+
+  # Last-known-good: before the first change, note what is running now (cheaply,
+  # no waiting) so a rollback can prove its target, and remember how to run it.
+  [ -s "$STATE_DIR/last_good" ] || { containers_ok && printf '%s' "$old" > "$STATE_DIR/last_good" || true; }
+  if [ "$old" != "$new" ]; then
+    printf '%s' "$old" > "$STATE_DIR/prev_sha"
+    grep -E '^DRB_TAG_[A-Z_]+=src-[0-9a-f]{40}$' .env 2>/dev/null | cut -d= -f2 > "$STATE_DIR/prev_pins" || true
+    printf '%s %s %s' "$(envget IMAGE_REGISTRY)" "$(envget DOCKER_ORG)" "$(envget DOCKER_REPO)" > "$STATE_DIR/prev_source"
   fi
 
   # Image sources, tried in order (node-26#53, server-26#318). Hardcoded here,
@@ -469,6 +660,18 @@ do_update() {
     local tfile="$INSTALL_DIR/.drb-update-compose.yml" pulled="" src tried=""
     git show "$new:docker-compose.yml" > "$tfile" || { rm -f "$tfile"; err "could not read docker-compose.yml at ${new:0:12}"; return 1; }
     local -a tc=(-f "$tfile" --project-directory "$INSTALL_DIR")
+    # Metered link (portal setting): never start a multi-GB pull unasked. Free if
+    # every pinned image is already local; an admin's per-node "allow metered"
+    # update overrides it. Nothing is changed, and the request stays pending.
+    if [ "$(cat "$STATE_DIR/metered" 2>/dev/null || true)" = true ] && [ "$allow_metered" != true ]; then
+      if ! ( export IMAGE_REGISTRY="$(envget IMAGE_REGISTRY)" DOCKER_ORG="$(envget DOCKER_ORG)" DOCKER_REPO="$(envget DOCKER_REPO)"
+             [ "$pin" = 1 ] && while IFS= read -r l; do export "$l"; done < <(drb_image_tags "$INSTALL_DIR" "$new")
+             [ "$pin" = 1 ] && drb_images_present "${tc[@]}" ); then
+        rm -f "$tfile"
+        err "deferred: this node is on a metered link and the new images are not downloaded yet"
+        return 4
+      fi
+    fi
     for src in "${SOURCES[@]}"; do
       local s_reg s_org s_repo
       read -r s_reg s_org s_repo <<< "$src"
@@ -516,28 +719,19 @@ do_update() {
   fi
   # --force-recreate: app code is bind-mounted from the checkout (install.sh
   # D3), so a code-only change also needs every container restarted.
-  docker compose up -d --no-build --force-recreate --remove-orphans || { err "docker compose up failed"; return 1; }
-
-  # Drop pinned images this node no longer runs. `image prune` only removes
-  # dangling images, and every previous src- tag is still tagged. `image rm`
-  # without -f refuses anything a container still uses.
-  if [ "$pin" = 1 ]; then
-    local keep ref
-    keep="$(drb_image_tags "$INSTALL_DIR" "$new" | cut -d= -f2)"
-    docker images --format '{{.Repository}}:{{.Tag}}' | grep -E ':src-[0-9a-f]{40}$' \
-      | while IFS= read -r ref; do
-          grep -qxF "${ref##*:}" <<< "$keep" || docker image rm "$ref" >/dev/null 2>&1 || true
-        done || true
-  fi
-  docker image prune -f >/dev/null 2>&1 || true
-
-  # node-26#41: neither of the above ever freed BuildKit cache or untagged-
-  # but-unused images, so a BUILD=1 node grew ~40 GB of build cache plus
-  # 16 GB of stale images until the root disk hit 100% and recording silently
-  # stopped (node-002, 17 days). Both prunes skip anything a container uses;
-  # the age filters keep the cache warm for the next build.
-  docker builder prune -af --filter until=72h >/dev/null 2>&1 || true
-  docker image prune -af --filter until=168h >/dev/null 2>&1 || true
+  GATE_T0="$SECONDS"
+  local up_ok=1 gate=bad
+  docker compose up -d --no-build --force-recreate --remove-orphans || { err "docker compose up failed"; up_ok=0; }
+  [ "$up_ok" = 1 ] && gate="$(health_gate)"
+  case "$gate" in
+    ok)       log "health gate passed — ${new:0:12} is last-known-good"; prove_release ;;
+    unproven) log "health gate: containers healthy but C2 could not confirm — ${new:0:12} stays on probation, previous images kept"
+              printf '%s' "$new" > "$STATE_DIR/probation" ;;
+    *)        err "health gate failed for ${new:0:12} (containers not healthy, or C2 does not see this node check in)"
+              if [ "$old" != "$new" ] && do_rollback; then return 3; fi
+              return 1 ;;
+  esac
+  return 0
 }
 
-main "$@"
+if [ "${1:-}" = --self-test ]; then selftest; else main "$@"; fi
