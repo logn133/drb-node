@@ -3,6 +3,15 @@
 # Configuration file path
 CONFIG_FILE="/configs/active.cfg.json"
 
+# --- Supervised mode (WP-6): the Python supervisor starts multi_rx + liquidsoap,
+# restarts a dead/defunct liquidsoap with backoff and an hourly cap, and exits
+# with multi_rx's code. Falls back to the legacy behaviour below if the module
+# is missing (e.g. an older bind-mounted /app).
+SUPERVISOR=/app/internal/audio_supervisor.py
+if [ -f "$SUPERVISOR" ] && command -v python >/dev/null 2>&1; then
+    exec python "$SUPERVISOR" "$CONFIG_FILE"
+fi
+
 # --- Start the main OP25 receiver (multi_rx.py) in the background ---
 # The '&' sends the process to the background.
 echo "Starting multi_rx.py..."

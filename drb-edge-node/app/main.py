@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from app.config import settings
 from app.models import SystemConfig, normalize_sdr_pins, normalize_secondary_priority
 from app.internal.logger import logger
@@ -377,5 +378,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=f"DRB Edge Node — {settings.node_id}", lifespan=lifespan)
+
+
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    """Unauthenticated liveness for the Docker HEALTHCHECK: says only yes/no."""
+    from app.internal import selfhealth
+    from app.internal.call_recorder import call_recorder
+    from app.internal.mqtt_manager import mqtt_manager
+    ok = selfhealth.edge_healthy(call_recorder.is_capturing, bool(settings.c2_url), mqtt_manager.is_connected)
+    return JSONResponse({"healthy": ok}, status_code=200 if ok else 503)
+
+
 app.include_router(api.router)
 app.include_router(ui.router)
