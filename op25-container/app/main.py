@@ -1,9 +1,9 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from contextlib import asynccontextmanager
 import os
 import routers.op25_controller as op25_controller
 from internal.logger import create_logger
-from internal import error_ring
+from internal import error_ring, audio_health
 from internal.liquidsoap_config_utils import generate_liquid_script
 from models import IcecastConfig
 from config import settings, bind_host
@@ -40,10 +40,37 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(op25_controller.create_op25_router(), prefix="/op25")
 
 
+_synced_event_seq = 0
+
+
+def _sync_supervisor_events() -> None:
+    """The audio supervisor is a separate process; replay its new events as log
+    records here so every self-heal action rides the WARNING+ uplink (#53)."""
+    global _synced_event_seq
+    state = audio_health.read_state()
+    for ev in (state or {}).get("events", []):
+        if ev["seq"] > _synced_event_seq:
+            _synced_event_seq = ev["seq"]
+            if ev["level"] in ("WARNING", "ERROR"):
+                (LOGGER.error if ev["level"] == "ERROR" else LOGGER.warning)(f"[self-heal] {ev['msg']}")
+
+
 @app.get("/logs/errors")
 def recent_errors(after: int = 0):
     """WARNING+ records since `after`, drained by edge-node for C2 (node-26#53)."""
+    _sync_supervisor_events()
     return _ERRORS.since(after)
+
+
+@app.get("/health")
+def health(response: Response):
+    """Real-function health for the Docker HEALTHCHECK and the checkin (WP-6)."""
+    pgid = op25_controller._read_pgid()
+    expected = pgid is not None  # pgid file is removed by an API stop; present = should be up
+    report = audio_health.evaluate(expected, audio_health.read_procs(pgid), audio_health.read_state())
+    if not report["healthy"]:
+        response.status_code = 503
+    return report
 
 
 if __name__ == "__main__":

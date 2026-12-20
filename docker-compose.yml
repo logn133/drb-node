@@ -23,6 +23,11 @@ services:
       # become a credential that is published in this file.
       ICECAST_SOURCE_PASSWORD: ${ICECAST_SOURCE_PASSWORD:?set ICECAST_SOURCE_PASSWORD in .env (run setup.sh, or openssl rand -base64 24)}
       ICECAST_ADMIN_PASSWORD: ${ICECAST_ADMIN_PASSWORD:?set ICECAST_ADMIN_PASSWORD in .env (run setup.sh, or openssl rand -base64 24)}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   # No `ports:` here — network_mode: host makes it a no-op either way. The
   # control API (:8001) and OP25's HTTP terminal (:8081) are unauthenticated,
@@ -44,6 +49,15 @@ services:
       - pulse_socket:/run/pulse
     environment:
       PULSE_SERVER: unix:/run/pulse/native
+    # Real function, not "process exists": multi_rx + liquidsoap alive (and no
+    # defunct audio process) whenever OP25 is meant to be running. Docker only
+    # flags this; the audio supervisor inside the container does the restarts.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8001/health', timeout=4)\""]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     depends_on:
       - icecast
 
@@ -78,6 +92,13 @@ services:
       - pulse_socket:/run/pulse
     environment:
       PULSE_SERVER: unix:/run/pulse/native
+    # MQTT connected (when a C2 is configured) and the recorder capturing.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:80/healthz', timeout=4)\""]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 90s
     depends_on:
       - icecast
       - op25

@@ -426,6 +426,12 @@ class MQTTManager:
         last = spool["last_result"] or {}
         payload["last_upload_status"] = last.get("status")
         payload["last_upload_kind"] = last.get("kind")
+        # Self-health telemetry (WP-6). Best-effort: never block the checkin.
+        try:
+            from app.internal import selfhealth
+            payload["health"] = await selfhealth.collect(secondary.get("devices") if secondary else None)
+        except Exception as e:
+            logger.debug(f"self-health telemetry failed: {e}")
         self._publish(self._t_checkin, payload, qos=1)
 
     def _publish(self, topic: str, payload: dict, qos: int = 0, retain: bool = False):
