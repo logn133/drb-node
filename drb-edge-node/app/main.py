@@ -165,6 +165,11 @@ async def on_call_end(data: dict):
 
 
 async def on_command(payload: dict):
+    if "cmd_id" in payload:
+        # Typed, acknowledged envelope (WP-2) — see internal/commands.py.
+        from app.internal.commands import command_executor
+        await command_executor.handle(payload, mqtt_manager.publish_command_result)
+        return
     action = payload.get("action")
     logger.info(f"Command received: {action}")
 
