@@ -73,6 +73,7 @@ services:
     volumes:
       - ./configs:/configs
       - ./recordings:/recordings
+      - /var/lib/drb-hostd/out:/hostd:ro   # host-agent results (root-written, read-only here)
       - ./drb-edge-node/app:/app/app
       - pulse_socket:/run/pulse
     environment:

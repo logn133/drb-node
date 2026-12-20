@@ -128,7 +128,41 @@ Unit=drb-update.service
 WantedBy=multi-user.target
 EOF
 
+# Host agent (remote-ops WP-1): allowlisted host verbs for the dashboard. A
+# failure here must never block the updater, so every step is non-fatal.
+if install -d -m 755 /var/lib/drb-hostd /var/lib/drb-hostd/out \
+   && install -d -m 1777 "$INSTALL_DIR/configs/hostd" "$INSTALL_DIR/configs/hostd/requests"; then
+  cat > "$UNIT_DIR/drb-hostd.service" <<EOF
+[Unit]
+Description=DRB node host agent (allowlisted host actions)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $INSTALL_DIR/scripts/drb-hostd.sh
+TimeoutStartSec=10min
+Nice=5
+EOF
+  cat > "$UNIT_DIR/drb-hostd.path" <<EOF
+[Unit]
+Description=DRB node host agent - request watcher
+
+[Path]
+PathExistsGlob=$INSTALL_DIR/configs/hostd/requests/*
+Unit=drb-hostd.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  HOSTD_OK=1
+else
+  HOSTD_OK=0
+  echo "install-updater: WARNING: could not set up the host agent dirs (continuing)" >&2
+fi
+
 systemctl daemon-reload
+[ "$HOSTD_OK" = 1 ] && { systemctl enable --now drb-hostd.path >/dev/null 2>&1 \
+  || echo "install-updater: WARNING: could not enable drb-hostd.path (continuing)" >&2; }
 systemctl enable --now drb-update.timer drb-update.path >/dev/null 2>&1 \
   || die "could not enable drb-update.timer/path"
 printf 'install-updater: host updater enabled (timer every ~15 min + MQTT sentinel), tracking %s @ %s\n' \
