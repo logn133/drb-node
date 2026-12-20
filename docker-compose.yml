@@ -2,8 +2,18 @@
 # checked out (DRB_TAG_* = src-<git tree hash>, written into .env by install.sh
 # and scripts/drb-update.sh via scripts/image-tags.sh — node-26#19). Unset, as
 # in local dev, they fall back to :latest / :stable, which CI builds from main.
+# Every service's stdout log is capped (node-26#41 follow-up): json-file never
+# rotates by default, and secondary-sdr's dump1090 prints every ADS-B frame
+# (~350 MB/day measured on node-002), enough to fill a 29 GB card in weeks.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 services:
   icecast:
+    logging: *default-logging
     image: ${IMAGE_REGISTRY:-ghcr.io}/${DOCKER_ORG:-logn133}/${DOCKER_REPO:-drb-node}/icecast:${DRB_TAG_ICECAST:-latest}
     build: ./icecast
     restart: unless-stopped
@@ -20,6 +30,7 @@ services:
   # rather than being exposed. edge-node still reaches both over localhost
   # because it shares this host network namespace.
   op25:
+    logging: *default-logging
     image: ${IMAGE_REGISTRY:-ghcr.io}/${DOCKER_ORG:-logn133}/${DOCKER_REPO:-drb-node}/op25-client:${DRB_TAG_OP25:-stable}
     build: ./op25-container
     restart: unless-stopped
@@ -42,6 +53,7 @@ services:
   # node-26#9. Same network/device access as op25 for the same reason: it
   # needs the raw USB device, not a virtualized one.
   secondary-sdr:
+    logging: *default-logging
     image: ${IMAGE_REGISTRY:-ghcr.io}/${DOCKER_ORG:-logn133}/${DOCKER_REPO:-drb-node}/secondary-sdr:${DRB_TAG_SECONDARY_SDR:-latest}
     build: ./secondary-sdr-container
     restart: unless-stopped
@@ -52,6 +64,7 @@ services:
       - /dev:/dev
 
   edge-node:
+    logging: *default-logging
     image: ${IMAGE_REGISTRY:-ghcr.io}/${DOCKER_ORG:-logn133}/${DOCKER_REPO:-drb-node}/edge-node:${DRB_TAG_EDGE_NODE:-latest}
     build: ./drb-edge-node
     restart: unless-stopped
