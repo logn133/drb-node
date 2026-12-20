@@ -24,6 +24,48 @@ from app.internal.logger import logger
 _TIMEOUT = 15
 
 
+def _c2() -> str:
+    return (settings.c2_url or "").rstrip("/")
+
+
+async def fetch_credentials() -> Optional[dict]:
+    """Like fetch_api_key but returns the whole answer: api_key plus, during a
+    two-phase rotation, pending_api_key + rotation_id. None on any failure."""
+    secret = credentials.get_pickup_secret()
+    if not settings.c2_url or not secret:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            r = await client.get(f"{_c2()}/nodes/{settings.node_id}/credentials",
+                                 headers={"X-Pickup-Secret": secret})
+        body = r.json() if r.status_code == 200 else None
+    except Exception as e:
+        logger.warning(f"Credential poll: could not reach C2 ({e}).")
+        return None
+    return body if isinstance(body, dict) else None
+
+
+async def confirm_pending(key: str) -> Optional[bool]:
+    """Authenticate to C2 with the NEW key (this IS the confirmation). True =
+    committed (old key now revoked), False = C2 refused the key (expired /
+    reverted), None = could not tell (network, 5xx): keep both keys, retry."""
+    if not settings.c2_url:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            r = await client.post(f"{_c2()}/nodes/{settings.node_id}/key-confirm",
+                                  headers={"Authorization": f"Bearer {key}"})
+    except Exception as e:
+        logger.warning(f"Key confirm: could not reach C2 ({e}); will retry.")
+        return None
+    if r.status_code == 200:
+        return True
+    if r.status_code == 401:
+        return False
+    logger.warning(f"Key confirm: HTTP {r.status_code} from C2; will retry.")
+    return None
+
+
 async def fetch_api_key() -> Optional[str]:
     """Ask C2 for this node's api_key. Returns it, or None when there isn't one
     to be had yet (not approved, no pickup secret, C2 unreachable, rejected).

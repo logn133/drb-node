@@ -25,17 +25,23 @@ from app.internal.logger import logger
 _CREDS_FILE = Path(settings.config_path) / "credentials.json"
 _PICKUP_FILE = Path(settings.config_path) / "pickup_secret"
 _api_key: str | None = None
+# Two-phase rotation (WP-5): a new key C2 pushed that has not been confirmed yet.
+# The current _api_key keeps working until C2 accepts the pending one.
+_pending_key: str | None = None
+_pending_rotation_id: str | None = None
 _auth_salt: bytes | None = None
 _session_secret: bytes | None = None
 
 
 def load() -> None:
     """Load persisted credentials from disk on startup."""
-    global _api_key, _auth_salt, _session_secret
+    global _api_key, _auth_salt, _session_secret, _pending_key, _pending_rotation_id
     if _CREDS_FILE.exists():
         try:
             data = json.loads(_CREDS_FILE.read_text())
             _api_key = data.get("api_key")
+            _pending_key = data.get("pending_api_key")
+            _pending_rotation_id = data.get("rotation_id")
             if data.get("auth_salt"):
                 _auth_salt = bytes.fromhex(data["auth_salt"])
             if data.get("session_secret"):
@@ -111,6 +117,37 @@ def get_pickup_secret() -> str | None:
     return secret or None
 
 
+def get_pending() -> tuple[str | None, str | None]:
+    """(pending_api_key, rotation_id) of an unconfirmed rotation, if any."""
+    return _pending_key, _pending_rotation_id
+
+
+def save_pending(key: str, rotation_id: str | None) -> None:
+    """Persist a pushed key BEFORE trying it, so a crash mid-confirm resumes."""
+    global _pending_key, _pending_rotation_id
+    _pending_key, _pending_rotation_id = key, rotation_id
+    _write()
+    logger.info("Pending API key saved (rotation not confirmed yet; current key still in use).")
+
+
+def promote_pending() -> str | None:
+    """C2 accepted the pending key: it becomes the current key."""
+    global _api_key, _pending_key, _pending_rotation_id
+    if not _pending_key:
+        return _api_key
+    _api_key, _pending_key, _pending_rotation_id = _pending_key, None, None
+    _write()
+    logger.info("API key rotation confirmed by C2; new key is now current.")
+    return _api_key
+
+
+def clear_pending() -> None:
+    global _pending_key, _pending_rotation_id
+    if _pending_key is not None:
+        _pending_key = _pending_rotation_id = None
+        _write()
+
+
 def save_api_key(key: str) -> None:
     global _api_key
     _api_key = key
@@ -121,6 +158,9 @@ def save_api_key(key: str) -> None:
 def _write() -> None:
     _CREDS_FILE.parent.mkdir(parents=True, exist_ok=True)
     data: dict = {"api_key": _api_key}
+    if _pending_key:
+        data["pending_api_key"] = _pending_key
+        data["rotation_id"] = _pending_rotation_id
     if _auth_salt is not None:
         data["auth_salt"] = _auth_salt.hex()
     if _session_secret is not None:
