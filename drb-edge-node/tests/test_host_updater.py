@@ -67,6 +67,8 @@ esac
 case "$*" in
   *"config --images"*) echo "reg.example/edge-node:$STUB_PULLED_TAG" ;;
   "image inspect"*) [ -z "${STUB_MISSING_IMAGE:-}" ] || exit 1 ;;
+  "info"*) echo "${STUB_DOCKER_ROOT:-}" ;;
+  "images"*) printf '%s\n' ${STUB_IMAGES:-} ;;
 esac
 exit 0
 '''
@@ -562,3 +564,111 @@ def test_checkin_reports_host_facts_for_the_signing_rollout(env):
     calls = _calls(env)
     assert '"signing":"unsigned_old_git"' in calls
     assert '"git_version":"2.30.2"' in calls
+
+
+# ── Disk reclaim + portal clean-up (Toughny, 12/2026: 0 GB free) ──────────────
+STUB_DF = r"""#!/usr/bin/env bash
+echo "Filesystem 1024-blocks Used Available Capacity Mounted"
+echo "/dev/root 30000000 29000000 ${STUB_DF_KB} 99% /"
+"""
+PIN = "src-" + "d" * 40
+OLDPIN = "src-" + "e" * 40
+
+
+def _disk(env, free_kb):
+    _exe(env["stub"] / "bin" / "df", STUB_DF)
+    env["env"]["STUB_DF_KB"] = str(free_kb)
+    root = env["stub"] / "dockerroot"
+    cdir = root / "containers" / ("f" * 64)
+    cdir.mkdir(parents=True)
+    log = cdir / ("f" * 64 + "-json.log")
+    with open(log, "wb") as f:
+        f.truncate(50 * 1024 * 1024)
+    (cdir / ("f" * 64 + "-json.log.1")).write_text("old")
+    env["env"]["STUB_DOCKER_ROOT"] = str(root)
+    env["env"]["STUB_IMAGES"] = f"reg/edge-node:{PIN} reg/edge-node:{OLDPIN} <none>:<none>"
+    with open(env["inst"] / ".env", "a") as f:
+        f.write(f"DRB_TAG_EDGE_NODE={PIN}\n")
+    rec = env["inst"] / "recordings"
+    (rec / "spool").mkdir(parents=True)
+    (rec / "spool" / "owed.flac").write_text("x")
+    old = rec / "orphan.mp3"
+    old.write_text("x")
+    os.utime(old, (1, 1))
+    (rec / "fresh.mp3").write_text("x")
+    return log, rec
+
+
+def test_disk_ok_means_no_reclaim(env):
+    _disk(env, 20_000_000)
+    assert _run(env).returncode == 0
+    calls = _calls(env)
+    assert "docker builder prune" not in calls and "image rm" not in calls
+
+
+def test_low_disk_normal_reclaim_keeps_pins_and_compose_containers(env):
+    log, rec = _disk(env, 2_000_000)
+    r = _run(env)
+    assert r.returncode == 0, r.stderr
+    calls = _calls(env)
+    assert "docker container prune -f --filter label!=com.docker.compose.project" in calls
+    assert f"docker image rm reg/edge-node:{OLDPIN}" in calls
+    assert f"image rm reg/edge-node:{PIN}" not in calls      # installed release: rollback path
+    assert "<none>" not in calls
+    assert os.path.getsize(log) > 0                          # logs only in the aggressive tier
+    assert (rec / "orphan.mp3").exists()
+    # Reclaim runs before the check-in (which needs disk for its temp dir).
+    assert calls.index("docker builder prune") < calls.index("update-check")
+
+
+def test_very_low_disk_aggressive_reclaim(env):
+    log, rec = _disk(env, 300_000)
+    r = _run(env)
+    assert r.returncode == 0, r.stderr
+    assert os.path.getsize(log) == 0
+    assert not log.with_name(log.name + ".1").exists()
+    assert not (rec / "orphan.mp3").exists()
+    assert (rec / "fresh.mp3").exists()                     # could be a call mid-upload
+    assert (rec / "spool" / "owed.flac").exists()            # still owed to C2: never touched
+    assert (env["inst"] / "configs" / "credentials.json").exists()
+
+
+def test_portal_clean_request_runs_once_and_is_reported(env):
+    log, rec = _disk(env, 20_000_000)
+    (env["stub"] / "response").write_text(json.dumps({"clean_requested_at": "2026-12-20T10:00:00+00:00"}))
+    r = _run(env)
+    assert r.returncode == 0, r.stderr
+    calls = _calls(env)
+    assert os.path.getsize(log) == 0
+    assert '"clean_result":"ok"' in calls
+    assert '"clean_applied_request_at":"2026-12-20T10:00:00+00:00"' in calls
+    assert '"disk_free_kb":20000000' in calls
+    assert "docker compose" not in calls                     # a clean-up is not an update
+    (env["stub"] / "calls").write_text("")
+    assert _run(env).returncode == 0
+    assert "docker builder prune" not in _calls(env)
+
+
+def test_clean_sentinel_triggers_clean_and_is_consumed(env):
+    log, _ = _disk(env, 20_000_000)
+    s = env["inst"] / "configs" / "clean-requested"
+    s.write_text("rm -rf /")
+    assert _run(env).returncode == 0
+    assert not s.exists()
+    assert os.path.getsize(log) == 0
+    assert "rm -rf" not in _calls(env)
+
+
+def test_malformed_clean_request_is_ignored(env):
+    log, _ = _disk(env, 20_000_000)
+    (env["stub"] / "response").write_text(json.dumps({"clean_requested_at": "$(reboot)"}))
+    assert _run(env).returncode == 0
+    assert os.path.getsize(log) > 0
+
+
+def test_compose_caps_every_service_log():
+    import yaml
+    d = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    for name, svc in d["services"].items():
+        opts = (svc.get("logging") or {}).get("options") or {}
+        assert svc["logging"]["driver"] == "json-file" and opts.get("max-size") and opts.get("max-file"), name

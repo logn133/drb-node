@@ -121,6 +121,7 @@ Description=DRB node updater — MQTT node_update sentinel
 
 [Path]
 PathExists=$INSTALL_DIR/configs/update-requested
+PathExists=$INSTALL_DIR/configs/clean-requested
 Unit=drb-update.service
 
 [Install]

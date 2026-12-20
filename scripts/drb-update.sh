@@ -183,15 +183,77 @@ main() {
   # end of do_update only run after a successful update, so a node that fills
   # up can never update its way out (Toughny, 12/2026: 0 GB free, no calls,
   # no remote access). Only unused images/cache/stopped containers/old logs.
-  local free_kb
-  free_kb="$(df -Pk "$INSTALL_DIR" 2>/dev/null | awk 'NR==2{print $4}')"
-  if [[ "$free_kb" =~ ^[0-9]+$ ]] && [ "$free_kb" -lt 3145728 ]; then
-    log "low disk (${free_kb} KB free) — reclaiming space before updating"
-    docker container prune -f >/dev/null 2>&1 || true
+  #
+  # Two tiers. "normal" (< 3 GB): caches and images nothing uses. "aggressive"
+  # (< 1 GB, or the portal's Clean up button): also empties container logs,
+  # old journal/rotated logs and orphaned recordings. NEVER touched, either
+  # tier: volumes, the upload spool (audio still owed to C2), configs, any
+  # image a container uses, any compose service container (even stopped:
+  # removing it would let its image go and strand the service until a pull),
+  # and the images pinned in .env for the installed release (rollback path).
+  # df "Available" excludes ext4's root-reserved blocks, so this is the view
+  # the edge-node reports as 0.0 GB while root may still have ~5% to work in.
+  free_kb_now() { df -Pk "$INSTALL_DIR" 2>/dev/null | awk 'NR==2{print $4}'; }
+  reclaim_disk() {  # reclaim_disk normal|aggressive -> stdout: KB freed
+    local before after keep img root
+    before="$(free_kb_now)"
+    keep="$(grep -E '^DRB_TAG_[A-Z_]+=src-[0-9a-f]{40}$' .env 2>/dev/null | cut -d= -f2 || true)"
+    docker container prune -f --filter 'label!=com.docker.compose.project' >/dev/null 2>&1 || true
     docker builder prune -af >/dev/null 2>&1 || true
-    docker image prune -af --filter until=24h >/dev/null 2>&1 || true
+    docker image prune -f >/dev/null 2>&1 || true   # dangling: superseded tags, partial pulls
+    # Unused tagged images (older src- releases, dev :latest builds), except
+    # the installed pins. No -f: `image rm` refuses an image any container uses.
+    docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | while IFS= read -r img; do
+      case "$img" in *'<none>'*|'') continue ;; esac
+      [ -n "$keep" ] && grep -qxF "${img##*:}" <<< "$keep" && continue
+      docker image rm "$img" >/dev/null 2>&1 || true
+    done || true
     journalctl --vacuum-size=100M >/dev/null 2>&1 || true
     apt-get clean >/dev/null 2>&1 || true
+    if [ "$1" = aggressive ]; then
+      journalctl --vacuum-size=50M >/dev/null 2>&1 || true
+      # Container stdout logs: secondary-sdr's dump1090 alone writes ~350 MB/day,
+      # and nodes released before compose logging limits never rotate them.
+      # dockerd appends (O_APPEND), so truncating a live log is safe.
+      root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+      if [[ "$root" =~ ^/[A-Za-z0-9._/-]+$ ]] && [ -d "$root/containers" ]; then
+        find "$root/containers" -mindepth 2 -maxdepth 2 -type f -name '*-json.log' -size +10M \
+          -exec truncate -s 0 {} + 2>/dev/null || true
+        find "$root/containers" -mindepth 2 -maxdepth 2 -type f -name '*-json.log.*' -delete 2>/dev/null || true
+      fi
+      find /var/log -xdev -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete 2>/dev/null || true
+      # Top-level recordings older than a day are leftovers: a saved call is
+      # uploaded and unlinked, or MOVED into recordings/spool (not touched here).
+      [ -d "$INSTALL_DIR/recordings" ] && [ ! -L "$INSTALL_DIR/recordings" ] \
+        && find "$INSTALL_DIR/recordings" -maxdepth 1 -type f \
+             \( -name '*.mp3' -o -name '*.flac' -o -name '*.wav' \) -mmin +1440 -delete 2>/dev/null || true
+    fi
+    after="$(free_kb_now)"
+    if [[ "$before" =~ ^[0-9]+$ ]] && [[ "$after" =~ ^[0-9]+$ ]] && [ "$after" -gt "$before" ]; then
+      echo $(( after - before ))
+    else
+      echo 0
+    fi
+  }
+
+  local free_kb freed
+  free_kb="$(free_kb_now)"
+  if [[ "$free_kb" =~ ^[0-9]+$ ]] && [ "$free_kb" -lt 3145728 ]; then
+    local tier=normal
+    [ "$free_kb" -lt 1048576 ] && tier=aggressive
+    log "low disk (${free_kb} KB free) — $tier reclaim before updating"
+    freed="$(reclaim_disk "$tier")"
+    log "reclaimed ${freed} KB ($(free_kb_now) KB free now)"
+  fi
+
+  # Portal "Clean up" (C2 clean_requested_at) or a local clean-requested
+  # sentinel: an aggressive reclaim even when the disk is fine. Reported back
+  # in the check-in as clean_* fields. Content of the sentinel is ignored.
+  local clean_reason="" clean_applied="" clean_freed="" clean_result=""
+  local CLEAN_SENTINEL="$INSTALL_DIR/configs/clean-requested"
+  if [ -e "$CLEAN_SENTINEL" ] || [ -L "$CLEAN_SENTINEL" ]; then
+    rm -f "$CLEAN_SENTINEL"
+    clean_reason="local sentinel"
   fi
 
   local reason=""
@@ -234,8 +296,12 @@ main() {
     else sig=unsigned_no_key; fi
     body="$(jq -nc --arg sha "$sha" --arg a "$1" --arg r "$2" \
       --arg osc "$osc" --arg gitv "$gitv" --arg sig "$sig" --arg uerr "$uerr" \
-      --arg reg "$(envget IMAGE_REGISTRY)" \
+      --arg reg "$(envget IMAGE_REGISTRY)" --arg dfree "$(free_kb_now)" \
+      --arg ca "$clean_applied" --arg cf "$clean_freed" --arg cr "$clean_result" \
       '{sha:$sha, signing:$sig} + (if $osc != "" then {os_codename:$osc} else {} end)
+                  + (if ($dfree | test("^[0-9]+$")) then {disk_free_kb:($dfree | tonumber)} else {} end)
+                  + (if $cr != "" then {clean_result:$cr, clean_freed_kb:(($cf | tonumber?) // 0)}
+                       + (if $ca != "" then {clean_applied_request_at:$ca} else {} end) else {} end)
                   + (if $reg != "" then {registry:$reg} else {} end)
                   + (if $uerr != "" then {error:$uerr} else {} end)
                   + (if $gitv != "" then {git_version:$gitv} else {} end)
@@ -276,6 +342,22 @@ main() {
     stable)  REF=stable ;;
   esac
 
+  local creq="" clast=""
+  if [ -n "${resp:-}" ]; then
+    creq="$(printf '%s' "$resp" | jq -r '.clean_requested_at // empty' 2>/dev/null || true)"
+    [[ "$creq" =~ ^[0-9T:.+Z-]{10,40}$ ]] || creq=""
+  fi
+  clast="$(cat "$STATE_DIR/last_clean_request" 2>/dev/null || true)"
+  if [ -n "$creq" ] && [ "$creq" != "$clast" ]; then
+    clean_applied="$creq"; clean_reason="${clean_reason:-C2 request $creq}"
+  fi
+  if [ -n "$clean_reason" ]; then
+    log "clean-up requested ($clean_reason) — aggressive reclaim"
+    clean_freed="$(reclaim_disk aggressive)"; clean_result=ok
+    log "clean-up freed ${clean_freed} KB ($(free_kb_now) KB free now)"
+    [ -n "$clean_applied" ] && printf '%s' "$clean_applied" > "$STATE_DIR/last_clean_request"
+  fi
+
   local last=""; last="$(cat "$STATE_DIR/last_request" 2>/dev/null || true)"
   local new_request=""
   if [ -n "$requested" ] && [ "$requested" != "$last" ]; then
@@ -300,7 +382,13 @@ main() {
       fi
     fi
   fi
-  [ -n "$reason" ] || { log "no update requested"; return 0; }
+  if [ -z "$reason" ]; then
+    log "no update requested"
+    if [ -n "$clean_result" ]; then
+      checkin "" "" >/dev/null 2>&1 || log "could not report the clean-up to C2"
+    fi
+    return 0
+  fi
 
   # ── Update ─────────────────────────────────────────────────────────────
   log "updating ($reason) — repo $REPO_URL @ $REF"
@@ -396,6 +484,9 @@ do_update() {
       tried="$tried $s_reg"
     done
     rm -f "$tfile"
+    # A failed pull can leave layers behind on a near-full disk; the old
+    # containers were never touched, so drop only what nothing uses.
+    [ -n "$pulled" ] || docker image prune -f >/dev/null 2>&1 || true
     [ -n "$pulled" ] || { err "images for ${new:0:12} not available from any source (tried:$tried) — nothing changed"; return 1; }
     read -r s_reg s_org s_repo <<< "$pulled"
     # Run what was pulled: the .env names the source that actually had it.
