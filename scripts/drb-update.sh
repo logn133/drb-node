@@ -179,6 +179,21 @@ main() {
   NODE_ID="$(envget NODE_ID)"; C2_URL="$(envget C2_URL)"; C2_URL="${C2_URL%/}"
   [[ "$NODE_ID" =~ ^[A-Za-z0-9_-]+$ ]] || { err "no valid NODE_ID in $INSTALL_DIR/.env"; return 1; }
 
+  # Reclaim space BEFORE anything can fail on a full disk. The prunes at the
+  # end of do_update only run after a successful update, so a node that fills
+  # up can never update its way out (Toughny, 12/2026: 0 GB free, no calls,
+  # no remote access). Only unused images/cache/stopped containers/old logs.
+  local free_kb
+  free_kb="$(df -Pk "$INSTALL_DIR" 2>/dev/null | awk 'NR==2{print $4}')"
+  if [[ "$free_kb" =~ ^[0-9]+$ ]] && [ "$free_kb" -lt 3145728 ]; then
+    log "low disk (${free_kb} KB free) — reclaiming space before updating"
+    docker container prune -f >/dev/null 2>&1 || true
+    docker builder prune -af >/dev/null 2>&1 || true
+    docker image prune -af --filter until=24h >/dev/null 2>&1 || true
+    journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+    apt-get clean >/dev/null 2>&1 || true
+  fi
+
   local reason=""
   local SENTINEL="$INSTALL_DIR/configs/update-requested"
   if [ -e "$SENTINEL" ] || [ -L "$SENTINEL" ]; then
