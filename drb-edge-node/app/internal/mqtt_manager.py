@@ -338,6 +338,12 @@ class MQTTManager:
         pending while disconnected, so no offline buffer here."""
         self._publish(self._t_logs, payload, qos=1)
 
+    def publish_command_result(self, payload: dict) -> None:
+        """Ack/progress/result of a typed command (WP-2). Not buffered: C2
+        re-sends an unfinished command on reconnect and the node replays the
+        stored outcome, so a lost report is recovered by the dedupe path."""
+        self._publish(f"nodes/{settings.node_id}/command_result", payload, qos=1)
+
     def publish_discord_actual(self, payload: dict) -> None:
         """What the Discord radio manager is actually doing. Not buffered while
         offline: a fresh report is sent after every change and periodically,
