@@ -87,6 +87,19 @@ chown root:root "$SIGNERS.tmp"; chmod 644 "$SIGNERS.tmp"; mv -f "$SIGNERS.tmp" "
 install -m 644 -o root -g root /dev/null /etc/drb/signing-required
 fi
 
+# Updater stub (remote-ops WP-3): the unit runs a tiny stable stub that falls
+# back to a known-good copy of drb-update.sh if the checkout's copy is broken.
+# Only used once it is in place and parses; otherwise the unit runs the script
+# directly, as before.
+STUB_DIR="${DRB_STUB_DIR:-/usr/local/sbin}"
+STUB="$STUB_DIR/drb-update-stub"
+RUN_CMD="/bin/bash $INSTALL_DIR/scripts/drb-update.sh"
+if [ -f "$INSTALL_DIR/scripts/drb-update-stub.sh" ] && bash -n "$INSTALL_DIR/scripts/drb-update-stub.sh" 2>/dev/null \
+   && install -d -m 755 "$STUB_DIR" \
+   && install -m 755 -o root -g root "$INSTALL_DIR/scripts/drb-update-stub.sh" "$STUB.tmp" && mv -f "$STUB.tmp" "$STUB"; then
+  RUN_CMD="/bin/bash $STUB"
+fi
+
 cat > "$UNIT_DIR/drb-update.service" <<EOF
 [Unit]
 Description=DRB node updater (node-26#15)
@@ -96,7 +109,7 @@ Requires=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $INSTALL_DIR/scripts/drb-update.sh
+ExecStart=$RUN_CMD
 TimeoutStartSec=$([ "$BUILD" = 1 ] && echo 3h || echo 45min)
 Nice=10
 EOF
